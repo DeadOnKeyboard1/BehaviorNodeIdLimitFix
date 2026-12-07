@@ -98,6 +98,7 @@ namespace InstanceTopology
 				}
 				added = bytes + (FindShared(shared.identity) ? 0 : shared.bytes);
 				if (available && added <= budget - used) break;
+				if (!oldest) return {};
 				result.retired[retiredCount++] = Remove(*oldest);
 			}
 			*available = {key, std::move(snapshot), bytes, shared, ++sequence};

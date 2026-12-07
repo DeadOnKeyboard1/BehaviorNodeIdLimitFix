@@ -58,14 +58,28 @@ namespace
 		bool Read(void* bytes, std::size_t size) noexcept
 		{
 			// Cache formats bound every read well below the Win32 I/O limit.
-			const auto count = static_cast<DWORD>(size);
-			DWORD read{};
-			if (!ReadFile(file.get(), bytes, count, &read, nullptr)) {
-				status = GraphCache::Result::unavailable;
-				return false;
+			auto* dst = static_cast<char*>(bytes);
+			auto remaining = static_cast<DWORD>(size);
+			while (remaining) {
+				DWORD read{};
+				if (!ReadFile(file.get(), dst, remaining, &read, nullptr)) {
+					status = GraphCache::Result::unavailable;
+					return false;
+				}
+				if (!read) {
+					status = GraphCache::Result::invalid;
+					return false;
+				}
+				dst += read;
+				remaining -= read;
 			}
-			if (read != count) status = GraphCache::Result::invalid;
-			return read == count;
+			return true;
+		}
+
+		bool ReadAll(std::vector<char>& buffer, std::size_t size)
+		{
+			buffer.resize(size);
+			return size == 0 || Read(buffer.data(), size);
 		}
 
 		std::uint64_t length{};
@@ -75,6 +89,16 @@ namespace
 		std::unique_ptr<void, decltype(&CloseHandle)> file;
 	};
 
+	std::optional<GraphPlan::Entry> ReadPlanFromSpan(std::span<const char> bytes)
+	{
+		return GraphPlan::ReadEntryBytes([&](char* target, std::size_t count) {
+			if (count > bytes.size()) return false;
+			std::memcpy(target, bytes.data(), count);
+			bytes = bytes.subspan(count);
+			return true;
+		}, bytes.size());
+	}
+
 	std::optional<GraphPlan::Entry> ReadPlan(CacheReader& file, std::size_t size)
 	{
 		if (size < GraphPlan::headerSize || size > GraphPlan::maxFileSize) return {};
@@ -82,13 +106,7 @@ namespace
 		std::array<char, 512> scratch;
 		if (size <= scratch.size()) {
 			if (!file.Read(scratch.data(), size)) return {};
-			std::span<const char> bytes(scratch.data(), size);
-			return GraphPlan::ReadEntryBytes([&](char* target, std::size_t count) {
-				if (count > bytes.size()) return false;
-				std::memcpy(target, bytes.data(), count);
-				bytes = bytes.subspan(count);
-				return true;
-			}, size);
+			return ReadPlanFromSpan(std::span<const char>(scratch.data(), size));
 		}
 		return GraphPlan::ReadEntryBytes([&](char* target, std::size_t count) { return file.Read(target, count); }, size);
 	}
@@ -195,16 +213,20 @@ namespace
 
 	bool WriteCacheFile(const std::filesystem::path& path, auto write)
 	{
-		std::error_code error;
-		std::filesystem::create_directories(path.parent_path(), error);
-		if (error) return false;
 		auto temporary = path;
 		static const auto started = GraphCache::Store::Clock::now().time_since_epoch().count();
 		temporary += std::format(".{}-{}-{}.tmp", GetCurrentProcessId(), started,
 			writeSequence.fetch_add(1, std::memory_order_relaxed));
 		RemoveTemporary cleanup{temporary};
 		std::ofstream output(temporary, std::ios::binary | std::ios::noreplace);
-		if (!output) return false;
+		if (!output) {
+			std::error_code error;
+			std::filesystem::create_directories(path.parent_path(), error);
+			if (error) return false;
+			output.clear();
+			output.open(temporary, std::ios::binary | std::ios::noreplace);
+			if (!output) return false;
+		}
 		cleanup.ownsFile = true;
 		if (!write(output)) return false;
 		output.close();
@@ -234,10 +256,37 @@ namespace
 		GraphPlan::Shape shape{};
 	};
 
-	GraphFile ReadGraphFile(const std::filesystem::path& path, GraphCache::Key key, bool withLinks)
+	GraphFile ReadGraphFile(const std::filesystem::path& path, GraphCache::Key key, bool withLinks,
+		std::vector<char>* scratch = nullptr)
 	{
 		CacheReader file(path);
 		if (file.status != GraphCache::Result::hit || file.length < minGraphFileBytes || file.length > maxGraphFileBytes) return {};
+		const auto totalBytes = static_cast<std::size_t>(file.length);
+		if (withLinks && scratch) {
+			if (!file.ReadAll(*scratch, totalBytes)) return {};
+			std::span<const char> data(scratch->data(), totalBytes);
+			std::uint64_t header[3]{};
+			std::uint32_t planLength{};
+			std::memcpy(header, data.data(), sizeof(header));
+			if (header[0] != graphStorageVersion || header[1] != key.graph || header[2] != key.shape) return {};
+			std::memcpy(&planLength, data.data() + sizeof(header), sizeof(planLength));
+			if (planLength > maxGraphFileBytes - graphHeaderBytes || graphHeaderBytes + planLength > totalBytes) return {};
+			const auto prefix = graphHeaderBytes + planLength;
+			if (totalBytes - prefix > InstanceTopology::Trace::maxPortableBytes) return {};
+			auto plan = ReadPlanFromSpan(data.subspan(graphHeaderBytes, planLength));
+			if (!plan) return {};
+			const auto shape = CachedShape(*plan);
+			if (shape.CacheVariant() != key.shape) return {};
+			auto links = plan->nodes * sizeof(std::uint16_t) <= preparedPlanLimit ?
+				InstanceTopology::Trace::ReadPortableBytes(totalBytes - prefix, *plan,
+					[tail = data.subspan(prefix)](char* target, std::size_t count) mutable {
+						if (count > tail.size()) return false;
+						std::memcpy(target, tail.data(), count);
+						tail = tail.subspan(count);
+						return true;
+					}) : std::nullopt;
+			return {std::make_shared<const GraphPlan::Entry>(std::move(*plan)), std::move(links), shape};
+		}
 		std::uint64_t header[3]{};
 		std::uint32_t planLength{};
 		if (!file.Read(header, sizeof(header)) || header[0] != graphStorageVersion || header[1] != key.graph ||
@@ -422,17 +471,21 @@ namespace GraphCache
 				memoryLimit = (std::max)(memoryLimit, std::size_t{64} + stats.selected);
 			}
 			if (stats.selected && !stopped() && progress) progress(0, stats.selected);
+			std::vector<char> ioScratch;
+			std::unordered_set<std::uint64_t> graphsWithTopology;
+			graphsWithTopology.reserve(graphKeys.size());
 			for (const auto& candidate : selected) {
 				if (stats.checked == stats.selected || stopped()) break;
 				const bool prepareIds = stats.preparedBytes < preparedByteLimit;
+				const bool wantTopology = prepareIds && stats.topologyBytes < topologyByteLimit &&
+					!graphsWithTopology.contains(candidate.key.graph);
 				// No file mutex across optional I/O. Gameplay can load or save
 				// this key independently, and its memory record takes precedence.
 				const auto path = PathFor(candidate.key);
 				auto graphPath = path;
 				graphPath.replace_extension(".graph");
 				GraphFile graph;
-				if (candidate.hasBundle) graph = ReadGraphFile(graphPath, candidate.key,
-					prepareIds && stats.topologyBytes < topologyByteLimit);
+				if (candidate.hasBundle) graph = ReadGraphFile(graphPath, candidate.key, wantTopology, &ioScratch);
 				auto entry = std::move(graph.entry);
 				auto shape = graph.shape;
 				if (!entry && !stopped()) {
@@ -450,7 +503,7 @@ namespace GraphCache
 					bool topologyOnDisk = graph.links.has_value();
 					if (prepareIds && idBytes <= preparedPlanLimit && idBytes <= preparedByteLimit - stats.preparedBytes) {
 						std::shared_ptr<const GraphSlimming::Payload> payload;
-						if (stats.topologyBytes < topologyByteLimit) {
+						if (wantTopology) {
 							auto links = std::move(graph.links);
 							if (!links) {
 								auto legacy = path;
@@ -461,7 +514,7 @@ namespace GraphCache
 										std::unique_lock lock(topologyFileMutexes[KeyHash{}(candidate.key) % topologyFileMutexes.size()],
 											std::try_to_lock);
 										if (lock && !stopped()) {
-											const auto existing = ReadGraphFile(graphPath, candidate.key, true);
+											const auto existing = ReadGraphFile(graphPath, candidate.key, true, &ioScratch);
 											topologyOnDisk = (existing.links && SamePlan(*existing.entry, *entry) &&
 												existing.links->SameLinks(*links)) || WriteGraphFile(graphPath, candidate.key, *entry, *links);
 										}
@@ -499,6 +552,7 @@ namespace GraphCache
 						if (prepared->payload) {
 							++stats.baked;
 							stats.topologyBytes += prepared->payload->links.CapacityBytes();
+							graphsWithTopology.insert(candidate.key.graph);
 						}
 					}
 				} else {
@@ -565,12 +619,32 @@ namespace GraphCache
 		std::scoped_lock lock(memoryMutex);
 		if (const auto found = preparedGraphs.find(graph); found != preparedGraphs.end()) {
 			if (found->second.requiresExactLookup) return {};
+			std::shared_ptr<const PreparedPlan> fallback;
+			Key fallbackKey{};
 			for (const auto shape : found->second.shapes) {
-				const auto record = loaded.find({graph, shape});
+				const Key key{graph, shape};
+				const auto record = loaded.find(key);
 				if (record != loaded.end() && record->second.prepared) {
-					record->second.lastUse = ++useSequence;
-					return record->second.prepared;
+					if (record->second.prepared->payload) {
+						record->second.lastUse = ++useSequence;
+						return record->second.prepared;
+					}
+					if (!fallback) {
+						fallback = record->second.prepared;
+						fallbackKey = key;
+					}
 				}
+			}
+			if (fallback) {
+				const auto offline = offlineGraphs.find(graph);
+				if (offline != offlineGraphs.end() && !offline->second.exactOnly && offline->second.plans.size() == 1 &&
+					offline->second.plans.front()->shape.CacheVariant() == fallbackKey.shape) {
+					return offline->second.plans.front();
+				}
+				if (const auto record = loaded.find(fallbackKey); record != loaded.end()) {
+					record->second.lastUse = ++useSequence;
+				}
+				return fallback;
 			}
 			preparedGraphs.erase(found);
 		}
@@ -678,7 +752,8 @@ namespace GraphCache
 				}
 				auto path = PathFor(key);
 				path.replace_extension(".graph");
-				const auto existing = ReadGraphFile(path, key, true);
+				std::vector<char> scratch;
+				const auto existing = ReadGraphFile(path, key, true, &scratch);
 				saved = (existing.links && SamePlan(*existing.entry, *payload.plan) &&
 					existing.links->SameLinks(payload.links)) || WriteGraphFile(path, key, *payload.plan, payload.links);
 				// Complete the request before another topology writer can take its place.

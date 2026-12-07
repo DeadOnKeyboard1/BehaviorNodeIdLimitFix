@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 1,
+  "name": "BehaviorNodeIdLimitFix",
+  "version": "2.5.5",
+  "buildSystem": "cmake",
+  "requireMsvc": true,
+  "requirePdb": true,
+  "clean": false,
+  "preBuildScript": "build-hooks/prebuild.ps1",
+  "cmake": {
+    "configurePreset": "build-release",
+    "buildPreset": "release",
+    "cleanDirectory": "build/release"
+  },
+  "artifacts": {
+    "dll": "build/release/BehaviorNodeIdLimitFix.dll",
+    "pdb": "build/release/BehaviorNodeIdLimitFix.pdb"
+  },
+  "package": {
+    "enabled": true,
+    "distDirectory": "dist",
+    "output": "BehaviorNodeIdLimitFix_Universal_SE-AE_TEST.zip",
+    "copyPdbToSymbols": true,
+    "symbolsDirectory": "symbols",
+    "files": [
+      {
+        "source": "${DLL}",
+        "destination": "SKSE/Plugins/BehaviorNodeIdLimitFix.dll"
+      },
+      {
+        "source": "${PDB}",
+        "destination": "SKSE/Plugins/BehaviorNodeIdLimitFix.pdb"
+      },
+      {
+        "source": "config/BehaviorNodeIdLimitFix.ini",
+        "destination": "SKSE/Plugins/BehaviorNodeIdLimitFix.ini"
+      }
+    ]
+  },
+  "validation": {
+    "privacy": true,
+    "skseDeclaration": true,
+    "structDependent": true,
+    "requireAddressLibraryV5": true,
+    "hooks": [
+      {
+        "name": "BShkbLink_PostNodeIds_PreSetup",
+        "id": 65241,
+        "offset": "0x3F",
+        "opcode": "E8",
+        "callTargetId": 65232
+      },
+      {
+        "name": "hkbBehaviorGraph_InitNodeIds",
+        "id": 58502,
+        "offset": "0x70",
+        "opcode": "E8",
+        "callTargetId": 58369
+      },
+      {
+        "name": "hkbStateMachine_staticClass",
+        "id": 58901,
+        "offset": "0x0",
+        "opcode": "488D05"
+      }
+    ]
+  }
+}

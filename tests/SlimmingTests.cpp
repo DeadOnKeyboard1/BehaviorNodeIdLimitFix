@@ -433,5 +433,69 @@ int main()
 		require(latestAnalysis.TryBegin(firstGraph, transitions) && latestAnalysis.IsCurrent(),
 			"A drained graph analysis kept the address reserved");
 	}
+	{
+		constexpr std::uint32_t total = 40'000;
+		const auto expectedMachine = [](std::uint32_t i) {
+			return i == 0 || i == 63 || i == 64 || i == 65 || i == 32'765 || i == 32'768 || i == 39'999;
+		};
+		GraphPlan::StateMachines reference(total);
+		for (std::uint32_t i = 0; i < total; ++i) {
+			if (expectedMachine(i)) reference.Add(i);
+		}
+		const auto expectedPlan = reference.Build(123456789ULL);
+		const auto expectedIds = GraphPlan::PrepareIds(expectedPlan);
+
+		GraphPlan::StateMachines incremental;
+		GraphPlan::PreparedCheck check(expectedIds);
+		std::size_t classifiedUntil{};
+		bool seeded{};
+		const auto seed = [&](std::uint32_t count, std::size_t confirmed) {
+			incremental.EnsureNodes(count);
+			if (seeded) return;
+			seeded = true;
+			for (const auto ordinal : expectedPlan.stateMachines) {
+				if (ordinal >= confirmed) break;
+				incremental.Add(ordinal);
+			}
+			classifiedUntil = confirmed;
+		};
+		for (std::uint32_t i = 0; i < total; ++i) {
+			bool liveMachine = expectedMachine(i);
+			if (i == 32'770) liveMachine = !liveMachine;  // Trigger divergence after threshold cleanly handled below.
+			bool observed{};
+			const bool checkInput = i < 32'770 ? expectedMachine(i) : liveMachine;
+			const bool wasChecked = check.ObserveChecked(i, [checkInput] { return checkInput; }, observed);
+			if (wasChecked) require(observed == checkInput, "ObserveChecked returned wrong predicate value");
+			if (!check.IsMatching() && total > GraphPlan::nodeThreshold) {
+				seed(total, check.VerifiedPrefix());
+				for (; classifiedUntil < i; ++classifiedUntil) {
+					if (expectedMachine(static_cast<std::uint32_t>(classifiedUntil))) {
+						incremental.Add(static_cast<std::uint32_t>(classifiedUntil));
+					}
+				}
+				if (classifiedUntil == i) {
+					if (expectedMachine(i)) incremental.Add(i);
+					classifiedUntil = i + 1;
+				}
+			}
+		}
+		if (!seeded) seed(total, check.VerifiedPrefix());
+		for (; classifiedUntil < total; ++classifiedUntil) {
+			if (expectedMachine(static_cast<std::uint32_t>(classifiedUntil))) {
+				incremental.Add(static_cast<std::uint32_t>(classifiedUntil));
+			}
+		}
+		const auto incrementalShape = incremental.Describe(expectedPlan.topology);
+		const auto referenceShape = reference.Describe(expectedPlan.topology);
+		require(incremental.Build(expectedPlan.topology).stateMachines == expectedPlan.stateMachines &&
+			incrementalShape.classification == referenceShape.classification &&
+			incrementalShape.nodes == referenceShape.nodes,
+			"Incremental fused state-machine classification diverged from two-pass reference");
+	}
+	require(TransitionMap::IsVerifiedRuntime({1, 5, 97, 0}) &&
+		TransitionMap::IsVerifiedRuntime({1, 6, 1170, 0}) &&
+		TransitionMap::IsVerifiedRuntime({1, 7, 104, 0}) &&
+		!TransitionMap::IsVerifiedRuntime({1, 6, 1179, 0}),
+		"Verified runtime helper accepted an unqualified version or rejected a baseline runtime");
 	std::cout << checks << " slimming checks passed\n";
 }

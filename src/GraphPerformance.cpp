@@ -20,19 +20,29 @@ namespace
 		std::mutex mutex;
 		Counters counts;
 	};
-	std::array<CounterSlot, hookCount> interval;
-	std::atomic_flag reporting{};
-	std::atomic_bool collecting{};
-	bool firstReport = true;
 	struct DetailLine
 	{
 		std::chrono::system_clock::time_point time;
 		std::string message;
 	};
-	std::mutex detailMutex;
-	std::array<DetailLine, detailCapacity> pendingDetails;
-	std::atomic_size_t pendingDetailCount{};
-	std::atomic_uint64_t droppedDetails{};
+	struct TelemetryState
+	{
+		std::mutex startMutex;
+		std::array<CounterSlot, hookCount> interval;
+		bool firstReport{true};
+		std::mutex detailMutex;
+		std::array<DetailLine, detailCapacity> pendingDetails;
+		std::atomic_size_t pendingDetailCount{};
+		std::atomic_uint64_t droppedDetails{};
+	};
+	TelemetryState& Telemetry()
+	{
+		// Process-lifetime telemetry pinned with the DLL: avoid CRT exit destructors racing the threadpool timer.
+		static auto* state = new TelemetryState{};
+		return *state;
+	}
+	std::atomic_flag reporting{};
+	std::atomic_bool collecting{};
 
 	std::int64_t Microseconds(GraphPerformance::Duration duration) noexcept
 	{
@@ -45,26 +55,29 @@ namespace
 		struct ResetReporting {
 			~ResetReporting() { reporting.clear(std::memory_order_release); }
 		} reset;
+		auto& state = Telemetry();
 		std::array<Counters, hookCount> recent;
 		for (std::size_t i = 0; i < recent.size(); ++i) {
-			std::scoped_lock lock(interval[i].mutex);
-			recent[i] = std::exchange(interval[i].counts, {});
+			std::scoped_lock lock(state.interval[i].mutex);
+			recent[i] = std::exchange(state.interval[i].counts, {});
 		}
 		std::array<DetailLine, detailCapacity> details;
 		std::size_t detailCount{};
 		{
-			std::scoped_lock lock(detailMutex);
-			detailCount = pendingDetailCount.load(std::memory_order_relaxed);
-			for (std::size_t i = 0; i < detailCount; ++i) details[i] = std::move(pendingDetails[i]);
-			pendingDetailCount.store(0, std::memory_order_relaxed);
+			std::scoped_lock lock(state.detailMutex);
+			detailCount = state.pendingDetailCount.load(std::memory_order_acquire);
+			for (std::size_t i = 0; i < detailCount; ++i) details[i] = std::move(state.pendingDetails[i]);
+			state.pendingDetailCount.store(0, std::memory_order_release);
 		}
-		const auto dropped = droppedDetails.exchange(0, std::memory_order_relaxed);
+		const auto dropped = state.droppedDetails.exchange(0, std::memory_order_relaxed);
 		auto log = spdlog::default_logger();
-		if (log) {
-			for (std::size_t i = 0; i < detailCount; ++i) {
-				const auto& detail = details[i];
-				log->log(detail.time, {}, spdlog::level::info, spdlog::string_view_t(detail.message.data(), detail.message.size()));
-			}
+		if (!log) {
+			state.firstReport = false;
+			return;
+		}
+		for (std::size_t i = 0; i < detailCount; ++i) {
+			const auto& detail = details[i];
+			log->log(detail.time, {}, spdlog::level::info, spdlog::string_view_t(detail.message.data(), detail.message.size()));
 		}
 		if (dropped) logger::info("Graph performance detail rows dropped={}.", dropped);
 		bool wrote = detailCount != 0 || dropped != 0;
@@ -90,11 +103,11 @@ namespace
 				Microseconds(exclusive.maximum), data.nestedCalls, Microseconds(data.nestedTime), data.slow16ms, data.slow50ms);
 			wrote = true;
 		}
-		if (firstReport && !wrote) {
+		if (state.firstReport && !wrote) {
 			logger::info("Graph performance: waiting for the first graph hook call.");
 			wrote = true;
 		}
-		firstReport = false;
+		state.firstReport = false;
 		if (wrote && log) log->flush();
 	}
 }
@@ -103,6 +116,9 @@ namespace GraphPerformance
 {
 	bool Start()
 	{
+		if (collecting.load(std::memory_order_acquire)) return true;
+		auto& state = Telemetry();
+		std::scoped_lock lock(state.startMutex);
 		if (collecting.load(std::memory_order_relaxed)) return true;
 		HMODULE module{};
 		if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
@@ -124,7 +140,8 @@ namespace GraphPerformance
 	{
 		if (!collecting.load(std::memory_order_acquire)) return;
 		const auto index = static_cast<std::size_t>(hook);
-		auto& slot = interval[index];
+		auto& state = Telemetry();
+		auto& slot = state.interval[index];
 		{
 			std::scoped_lock lock(slot.mutex);
 			slot.counts.Add(outcome, sample);
@@ -140,23 +157,35 @@ namespace GraphPerformance
 		}
 	}
 
+	bool HasDetailCapacity() noexcept
+	{
+		return collecting.load(std::memory_order_acquire) &&
+			Telemetry().pendingDetailCount.load(std::memory_order_acquire) < detailCapacity;
+	}
+
 	bool WantsDetail() noexcept
 	{
 		if (!collecting.load(std::memory_order_acquire)) return false;
-		if (pendingDetailCount.load(std::memory_order_relaxed) < detailCapacity) return true;
-		droppedDetails.fetch_add(1, std::memory_order_relaxed);
+		auto& state = Telemetry();
+		if (state.pendingDetailCount.load(std::memory_order_acquire) < detailCapacity) return true;
+		state.droppedDetails.fetch_add(1, std::memory_order_relaxed);
 		return false;
 	}
 
 	void QueueDetail(std::chrono::system_clock::time_point time, std::string line) noexcept
 	{
-		std::unique_lock lock(detailMutex, std::try_to_lock);
-		const auto index = pendingDetailCount.load(std::memory_order_relaxed);
-		if (!lock || index >= pendingDetails.size()) {
-			droppedDetails.fetch_add(1, std::memory_order_relaxed);
+		auto& state = Telemetry();
+		if (state.pendingDetailCount.load(std::memory_order_acquire) >= state.pendingDetails.size()) {
+			state.droppedDetails.fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
-		pendingDetails[index] = {time, std::move(line)};
-		pendingDetailCount.store(index + 1, std::memory_order_relaxed);
+		std::unique_lock lock(state.detailMutex, std::try_to_lock);
+		const auto index = state.pendingDetailCount.load(std::memory_order_acquire);
+		if (!lock || index >= state.pendingDetails.size()) {
+			state.droppedDetails.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		state.pendingDetails[index] = {time, std::move(line)};
+		state.pendingDetailCount.store(index + 1, std::memory_order_release);
 	}
 }

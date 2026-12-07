@@ -1,9 +1,9 @@
 #include "OfflineGraph.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <string_view>
-#include <unordered_map>
 
 namespace
 {
@@ -15,6 +15,82 @@ namespace
 	constexpr std::size_t maxEdges = 550'000;
 	constexpr std::size_t maxFixups = 900'000;
 	constexpr std::size_t maxReviewedRows = 1'000'000;
+
+	// Compact open-addressed table replacing std::unordered_map for u32 packfile keys.
+	// Keys in this packfile parser are byte offsets (< 64 MiB), so noNode is never a valid key.
+	template <class Value>
+	class FlatMap
+	{
+	public:
+		struct Slot
+		{
+			std::uint32_t key{noNode};
+			Value value{};
+		};
+
+		explicit FlatMap(std::size_t expected = 16) { Reserve(expected); }
+
+		void Reserve(std::size_t expected)
+		{
+			const auto wanted = (std::max)(std::size_t{16}, expected * 2);
+			const auto cap = std::bit_ceil(wanted);
+			if (cap > slots.size()) Rehash(cap);
+		}
+
+		[[nodiscard]] const Value* Find(std::uint32_t key) const noexcept
+		{
+			const auto mask = slots.size() - 1;
+			auto idx = Hash(key) & mask;
+			while (slots[idx].key != noNode) {
+				if (slots[idx].key == key) return &slots[idx].value;
+				idx = (idx + 1) & mask;
+			}
+			return nullptr;
+		}
+
+		std::pair<Value*, bool> Emplace(std::uint32_t key, Value value)
+		{
+			if ((count + 1) * 2 > slots.size()) Rehash(slots.size() * 2);
+			const auto mask = slots.size() - 1;
+			auto idx = Hash(key) & mask;
+			while (slots[idx].key != noNode) {
+				if (slots[idx].key == key) return {&slots[idx].value, false};
+				idx = (idx + 1) & mask;
+			}
+			slots[idx] = {key, std::move(value)};
+			++count;
+			return {&slots[idx].value, true};
+		}
+
+		[[nodiscard]] std::size_t Size() const noexcept { return count; }
+
+	private:
+		[[nodiscard]] static std::size_t Hash(std::uint32_t x) noexcept
+		{
+			x ^= x >> 16;
+			x *= 0x85ebca6bu;
+			x ^= x >> 13;
+			x *= 0xc2b2ae35u;
+			x ^= x >> 16;
+			return x;
+		}
+
+		void Rehash(std::size_t cap)
+		{
+			std::vector<Slot> grown(cap);
+			const auto mask = cap - 1;
+			for (auto& item : slots) {
+				if (item.key == noNode) continue;
+				auto idx = Hash(item.key) & mask;
+				while (grown[idx].key != noNode) idx = (idx + 1) & mask;
+				grown[idx] = std::move(item);
+			}
+			slots = std::move(grown);
+		}
+
+		std::vector<Slot> slots;
+		std::size_t count{};
+	};
 
 	template <class T>
 	T Value(Bytes data, std::size_t offset)
@@ -112,33 +188,33 @@ namespace
 			const auto [names, contents] = ReadLayout(file, file.size());
 			data = file.subspan(contents.start, contents.local);
 			const auto namesData = file.subspan(names.start, names.local);
-			std::unordered_map<std::uint32_t, Kind> classes;
+			FlatMap<Kind> classes(256);
 			for (std::size_t pos = 0; pos < namesData.size() && !Padding(namesData.subspan(pos));) {
 				const auto signature = Value<std::uint32_t>(namesData, pos);
-				if (Value<std::uint8_t>(namesData, pos + 4) != 9 || classes.size() >= 1024) throw Status::unsupported;
+				if (Value<std::uint8_t>(namesData, pos + 4) != 9 || classes.Size() >= 1024) throw Status::unsupported;
 				const auto name = Text(namesData, pos + 5);
 				if (name.empty()) throw Status::unsupported;
-				classes.emplace(static_cast<std::uint32_t>(pos + 5), Identify(name, signature));
+				(void)classes.Emplace(static_cast<std::uint32_t>(pos + 5), Identify(name, signature));
 				pos += 6 + name.size();
 			}
-			const auto rootClass = classes.find(Value<std::uint32_t>(file, 36));
-			if (rootClass == classes.end() || rootClass->second != Kind::container) throw Status::unsupported;
+			const auto* rootClass = classes.Find(Value<std::uint32_t>(file, 36));
+			if (!rootClass || *rootClass != Kind::container) throw Status::unsupported;
 			root = Value<std::uint32_t>(file, 28);
 
 			const auto section = file.subspan(contents.start, contents.end);
 			const auto localBytes = contents.global - contents.local;
 			const auto globalBytes = contents.object - contents.global;
 			const auto objectBytes = contents.exports - contents.object;
-			objects.reserve((std::min)(std::size_t{objectBytes} / 12, maxFixups));
+			objects.Reserve((std::min)(std::size_t{objectBytes} / 12, maxFixups));
 			ForTable(section.subspan(contents.object, objectBytes), 12, [&](Bytes row) {
 				const auto offset = Value<std::uint32_t>(row, 0);
-				const auto name = classes.find(Value<std::uint32_t>(row, 8));
-				if ((offset & 7) || offset >= data.size() || Value<std::uint32_t>(row, 4) != 0 || name == classes.end() ||
-					!objects.emplace(offset, name->second).second) throw Status::unsupported;
+				const auto* name = classes.Find(Value<std::uint32_t>(row, 8));
+				if ((offset & 7) || offset >= data.size() || Value<std::uint32_t>(row, 4) != 0 || !name ||
+					!objects.Emplace(offset, *name).second) throw Status::unsupported;
 			});
 			if (Type(root) != Kind::container) throw Status::unsupported;
 			CheckStop();
-			pointers.reserve((std::min)(std::size_t{localBytes} / 8, maxFixups) + (std::min)(std::size_t{globalBytes} / 12, maxFixups));
+			pointers.Reserve((std::min)(std::size_t{localBytes} / 8, maxFixups) + (std::min)(std::size_t{globalBytes} / 12, maxFixups));
 			ForTable(section.subspan(contents.local, localBytes), 8,
 				[&](Bytes row) { AddPointer(Value<std::uint32_t>(row, 0), Value<std::uint32_t>(row, 4)); });
 			ForTable(section.subspan(contents.global, globalBytes), 12, [&](Bytes row) {
@@ -146,6 +222,8 @@ namespace
 				AddPointer(Value<std::uint32_t>(row, 0), Value<std::uint32_t>(row, 8));
 			});
 		}
+
+		[[nodiscard]] std::size_t ObjectCount() const noexcept { return objects.Size(); }
 
 		void CheckStop() const
 		{
@@ -180,8 +258,8 @@ namespace
 
 		Kind Type(std::uint32_t offset) const
 		{
-			const auto item = objects.find(offset);
-			return item == objects.end() ? Kind::unknown : item->second;
+			const auto* item = objects.Find(offset);
+			return item ? *item : Kind::unknown;
 		}
 
 		void Children(std::uint32_t node, Kind type, std::vector<std::uint32_t>& edges)
@@ -229,7 +307,16 @@ namespace
 		{
 			while (!bytes.empty()) {
 				const auto chunk = bytes.first((std::min)(bytes.size(), std::size_t{4096}));
-				if (!std::ranges::all_of(chunk, [](char ch) { return static_cast<unsigned char>(ch) == 255; })) return false;
+				const auto* p = chunk.data();
+				std::size_t n = chunk.size();
+				for (; n >= sizeof(std::uint64_t); n -= sizeof(std::uint64_t), p += sizeof(std::uint64_t)) {
+					std::uint64_t word{};
+					std::memcpy(&word, p, sizeof(word));
+					if (word != ~std::uint64_t{0}) return false;
+				}
+				for (std::size_t i = 0; i < n; ++i) {
+					if (static_cast<unsigned char>(p[i]) != 255) return false;
+				}
 				bytes = bytes.subspan(chunk.size());
 				if (!bytes.empty()) CheckStop();
 			}
@@ -252,14 +339,14 @@ namespace
 		void AddPointer(std::uint32_t from, std::uint32_t to)
 		{
 			if (from > data.size() || data.size() - from < 8 ||
-				to >= data.size() || !pointers.emplace(from, to).second) throw Status::unsupported;
+				to >= data.size() || !pointers.Emplace(from, to).second) throw Status::unsupported;
 		}
 
 		std::uint32_t Pointer(std::uint32_t at) const
 		{
 			if (Value<std::uint64_t>(data, at) != 0) throw Status::unsupported;
-			const auto item = pointers.find(at);
-			return item == pointers.end() ? noNode : item->second;
+			const auto* item = pointers.Find(at);
+			return item ? *item : noNode;
 		}
 
 		Array Members(std::uint32_t at, unsigned stride) const
@@ -297,8 +384,8 @@ namespace
 		Bytes data;
 		std::uint32_t root{};
 		std::size_t remainingRows{maxReviewedRows};
-		std::unordered_map<std::uint32_t, std::uint32_t> pointers;
-		std::unordered_map<std::uint32_t, Kind> objects;
+		FlatMap<std::uint32_t> pointers;
+		FlatMap<Kind> objects;
 	};
 }
 
@@ -323,7 +410,10 @@ namespace OfflineGraph
 			auto name = file.Name(graph);
 			const auto root = file.Generator(graph);
 			std::vector<std::uint32_t> nodes{root}, edges, stateMachines;
-			std::unordered_map<std::uint32_t, std::uint32_t> ordinals{{root, 0}};
+			const auto objectHint = (std::min)(file.ObjectCount(), maxNodes);
+			nodes.reserve(objectHint);
+			FlatMap<std::uint32_t> ordinals(objectHint);
+			(void)ordinals.Emplace(root, 0);
 			GraphPlan::Signature topology;
 			InstanceTopology::Trace links(true);
 			std::size_t edgeCount{};
@@ -356,12 +446,12 @@ namespace OfflineGraph
 					if (edges[j] == noNode) {
 						row[j] = noNode;
 					} else {
-						const auto [position, added] = ordinals.try_emplace(edges[j], static_cast<std::uint32_t>(nodes.size()));
+						const auto [position, added] = ordinals.Emplace(edges[j], static_cast<std::uint32_t>(nodes.size()));
 						if (added) {
 							if (nodes.size() >= maxNodes) return {};
 							nodes.push_back(edges[j]);
 						}
-						row[j] = position->second;
+						row[j] = *position;
 					}
 					topology.Add(row[j]);
 				}

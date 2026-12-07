@@ -3,6 +3,7 @@
 #include "GraphCache.h"
 #include "GraphSlimming.h"
 #include "OfflineGraph.h"
+#include "TransitionMap.h"
 
 #include <Windows.h>
 #include <algorithm>
@@ -162,9 +163,19 @@ namespace
 	{
 		const std::unique_ptr<EventOwner> events(static_cast<EventOwner*>(context));
 		if (!events || startupEnded.load(std::memory_order_acquire) || finished.load(std::memory_order_acquire)) return 0;
+		{
+			// Avoid creating a GUI window on fast/warm startups that finish before the delay.
+			const HANDLE readyOrCancel[]{(*events)->ready, (*events)->cancelled};
+			constexpr DWORD progressDelayMs = 150;
+			if (WaitForMultipleObjects(2, readyOrCancel, FALSE, progressDelayMs) != WAIT_TIMEOUT) {
+				return 0;
+			}
+		}
+		if (startupEnded.load(std::memory_order_acquire) || finished.load(std::memory_order_acquire)) return 0;
 		WNDCLASSW type{};
 		type.lpfnWndProc = ProgressWindow;
 		type.hInstance = module;
+		type.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
 		type.lpszClassName = windowClass;
 		if (!RegisterClassW(&type)) return 0;
 
@@ -194,7 +205,8 @@ namespace
 				const auto button = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
 					client.right - scale(125), scale(88), scale(105), scale(27), window,
 					reinterpret_cast<HMENU>(static_cast<INT_PTR>(cancelButton)), module, nullptr);
-				if (button && SetTimer(window, refreshTimer, 33, nullptr) &&
+				if (!startupEnded.load(std::memory_order_acquire) && !finished.load(std::memory_order_acquire) &&
+					button && SetTimer(window, refreshTimer, 33, nullptr) &&
 					SetWindowPos(window, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)) {
 					SendMessageW(button, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
 					MSG message{};
@@ -246,11 +258,10 @@ namespace
 		OfflineGraph::Summary offline;
 		try {
 			const auto runtime = REL::Module::get().version();
-			const bool verified = runtime == REL::Version{1, 5, 97, 0} || runtime == REL::Version{1, 6, 1170, 0} ||
-				runtime == REL::Version{1, 7, 104, 0};
+			const bool verified = TransitionMap::IsVerifiedRuntime({runtime[0], runtime[1], runtime[2], runtime[3]});
 			if (verified && settings.persistentCache && settings.offlineGraphPreparation &&
 				!startupEnded.load(std::memory_order_relaxed)) {
-				const auto game = std::filesystem::path(REL::Module::get().filePath().data()).parent_path();
+				const auto game = std::filesystem::path(REL::Module::get().filePath()).parent_path();
 				offline = OfflineGraph::Prepare(game / L"Data/meshes", game / L"Data/SKSE/Plugins/BehaviorNodeIdLimitFix/Cache/Offline",
 					startupEnded, GraphCache::AdmitOffline,
 					[](unsigned checked, unsigned selected) noexcept { ReportProgress(Phase::offline, checked, selected); },
@@ -263,13 +274,13 @@ namespace
 
 		AnimationPreload::Summary animationStats;
 		std::uint64_t assetBudget{};
-		if (settings.preloadAnimationFiles && !startupEnded.load(std::memory_order_relaxed) && plansDone < deadline) {
+		if (settings.preloadAnimationFiles && !startupEnded.load(std::memory_order_relaxed)) {
 			try {
 				MEMORYSTATUSEX memory{};
 				memory.dwLength = sizeof(memory);
 				if (GlobalMemoryStatusEx(&memory)) assetBudget = AnimationPreload::BudgetBytes(memory.ullAvailPhys, settings.preloadAssetMaxMiB);
 				if (assetBudget) {
-					const auto game = std::filesystem::path(REL::Module::get().filePath().data()).parent_path();
+					const auto game = std::filesystem::path(REL::Module::get().filePath()).parent_path();
 					const auto meshes = game / L"Data/meshes";
 					const auto indexFile = game / L"Data/SKSE/Plugins/BehaviorNodeIdLimitFix/Cache/HKXIndex.bin";
 					const bool background = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != FALSE;
@@ -343,15 +354,21 @@ namespace
 	{
 		if (message->type == Messages::kInputLoaded || message->type == Messages::kPreLoadGame || message->type == Messages::kNewGame) {
 			const auto worker = startupWorker.exchange(nullptr, std::memory_order_acq_rel);
-			if (!worker) return;
+			if (!worker) {
+				startupEnded.store(true, std::memory_order_release);
+				return;
+			}
 			const auto window = std::exchange(windowThread, nullptr);
 			const auto events = std::move(startupEvents);
-			const bool completed = message->type == Messages::kInputLoaded && window && events &&
-				AwaitWork(events->ready, events->cancelled, worker, window);
+			// Keep startupEnded clear while kInputLoaded legitimately awaits the progress window.
+			const bool completed = finished.load(std::memory_order_acquire) ||
+				(message->type == Messages::kInputLoaded && window && events &&
+					AwaitWork(events->ready, events->cancelled, worker, window));
 			if (!completed && !finished.load(std::memory_order_acquire)) {
 				RequestCancel(events.get());
 				CancelSynchronousIo(worker);
 			}
+			startupEnded.store(true, std::memory_order_release);
 			CloseHandle(worker);
 			if (window) CloseHandle(window);
 			return;

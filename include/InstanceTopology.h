@@ -275,18 +275,22 @@ namespace InstanceTopology
 		[[nodiscard]] bool ValidateTopology(std::uint64_t expected) const noexcept
 		{
 			const auto edgeCount = IsPacked() ? packed.size() / edgeWidth : edges.size();
-			return WithOrdinals([&](auto ordinalAt) {
+			const auto* rowPtr = rows.data();
+			const auto rowCount = rows.size();
+			const auto nodeTotal = nodeCount;
+			const auto checkWith = [&](auto ordinalAt) noexcept {
 				GraphPlan::Signature topology;
 				std::uint32_t begin{}, nextNode{}, discovered{1};
-				for (const auto& row : rows) {
-					if (row.ordinal < nextNode || row.ordinal >= discovered || row.ordinal >= nodeCount ||
+				for (std::size_t r = 0; r < rowCount; ++r) {
+					const auto row = rowPtr[r];
+					if (row.ordinal < nextNode || row.ordinal >= discovered || row.ordinal >= nodeTotal ||
 						row.end <= begin || row.end > edgeCount) return false;
-					topology.AddEmptyNodes(row.ordinal - nextNode);
+					if (const auto empty = row.ordinal - nextNode) topology.AddEmptyNodes(empty);
 					topology.Add(row.end - begin);
 					for (auto edge = begin; edge < row.end; ++edge) {
 						const auto index = ordinalAt(edge);
 						if (index != GraphPlan::noNode) {
-							if (index > discovered || index >= nodeCount) return false;
+							if (index > discovered || index >= nodeTotal) return false;
 							if (index == discovered) ++discovered;
 						}
 						topology.Add(index);
@@ -294,10 +298,30 @@ namespace InstanceTopology
 					begin = row.end;
 					nextNode = row.ordinal + 1;
 				}
-				if (begin != edgeCount || discovered != nodeCount) return false;
-				topology.AddEmptyNodes(nodeCount - nextNode);
+				if (begin != edgeCount || discovered != nodeTotal) return false;
+				if (const auto tail = nodeTotal - nextNode) topology.AddEmptyNodes(tail);
 				return topology.value == expected;
-			});
+			};
+			if (edgeWidth == 2) {
+				const auto* data = packed.data();
+				return checkWith([data](std::size_t index) noexcept -> std::uint32_t {
+					std::uint16_t low;
+					std::memcpy(&low, data + index * 2, sizeof(low));
+					return low == 0xFFFFu ? GraphPlan::noNode : low;
+				});
+			}
+			if (edgeWidth == 3) {
+				const auto* data = packed.data();
+				return checkWith([data](std::size_t index) noexcept -> std::uint32_t {
+					const auto* p = data + index * 3;
+					std::uint16_t low;
+					std::memcpy(&low, p, sizeof(low));
+					const std::uint32_t value = low | (static_cast<std::uint32_t>(p[2]) << 16);
+					return value == 0xFFFFFFu ? GraphPlan::noNode : value;
+				});
+			}
+			const auto* data = edges.data();
+			return checkWith([data](std::size_t index) noexcept { return data[index]; });
 		}
 
 		void Swap(Trace& other) noexcept
@@ -343,11 +367,20 @@ namespace InstanceTopology
 		[[nodiscard]] bool PackEdges(std::span<std::uint8_t> output) const noexcept
 		{
 			static_assert(std::endian::native == std::endian::little);
-			for (std::size_t i = 0; i < edges.size(); ++i) {
-				const auto value = edges[i];
-				if (value != GraphPlan::noNode && value >= nodeCount) return false;
+			const auto* __restrict src = edges.data();
+			auto* __restrict dst = output.data();
+			const std::size_t count = edges.size();
+			const auto limit = static_cast<std::uint32_t>(nodeCount);
+			for (std::size_t i = 0; i < count; ++i) {
+				const auto value = src[i];
+				if (static_cast<std::uint32_t>(value + 1u) > limit) return false;
 				// The low bytes of noNode are the packed null sentinel at either width.
-				std::memcpy(output.data() + i * width, &value, width);
+				if constexpr (width == 2) {
+					const auto low = static_cast<std::uint16_t>(value);
+					std::memcpy(dst + i * 2, &low, sizeof(low));
+				} else {
+					std::memcpy(dst + i * width, &value, width);
+				}
 			}
 			return true;
 		}
@@ -368,15 +401,30 @@ namespace InstanceTopology
 			return use([this](std::size_t i) { return edges[i]; });
 		}
 
+		template <class Node, class Inspect>
+		static bool InspectLeafRun(Node* const* nodePtr, std::size_t& index, std::size_t limit, Inspect& inspect)
+		{
+			const auto emptyCheck = [](std::size_t count, auto) noexcept { return count == 0; };
+			for (; index < limit; ++index) {
+				if (!inspect(nodePtr[index], index, emptyCheck)) return false;
+			}
+			return true;
+		}
+
 		template <std::uint32_t nullIndex, class Node, class PublishNew, class Inspect, class ReadOrdinal>
 		[[nodiscard]] bool ReplayUsing(std::vector<Node*>& nodes, PublishNew& publish, Inspect& inspect,
 			std::size_t& checked, ReadOrdinal readOrdinal) const
 		{
+			const auto* rowPtr = rows.data();
+			const auto rowCount = rows.size();
 			std::size_t row{};
 			std::uint32_t begin{};
-			for (; checked < nodeCount; ++checked) {
-				if (checked >= nodes.size()) return false;
-				const auto end = row < rows.size() && rows[row].ordinal == checked ? rows[row++].end : begin;
+			while (row < rowCount) {
+				const auto r = rowPtr[row++];
+				const auto leafLimit = (std::min)(static_cast<std::size_t>(r.ordinal), nodes.size());
+				if (!InspectLeafRun(nodes.data(), checked, leafLimit, inspect)) return false;
+				if (checked < r.ordinal || checked >= nodes.size()) return false;
+				const auto end = r.end;
 				if (!inspect(nodes[checked], checked, [&](std::size_t count, auto childAt) {
 					if (count != end - begin) return false;
 					for (std::size_t child = 0; child < count; ++child) {
@@ -389,9 +437,12 @@ namespace InstanceTopology
 					}
 					return true;
 				})) return false;
+				++checked;
 				begin = end;
 			}
-			return nodes.size() == nodeCount && row == rows.size();
+			const auto tailLimit = (std::min)(nodeCount, nodes.size());
+			if (!InspectLeafRun(nodes.data(), checked, tailLimit, inspect)) return false;
+			return checked == nodeCount && nodes.size() == nodeCount && row == rowCount;
 		}
 
 		// The root establishes liveness for ordinal zero. A matching live edge
@@ -401,12 +452,20 @@ namespace InstanceTopology
 		[[nodiscard]] bool MatchUsing(Node* root, std::span<Node* const> nodes, Inspect& inspect, ReadOrdinal readOrdinal) const
 		{
 			if (!Complete(nodes.size()) || !root || nodes.front() != root) return false;
+			const auto* nodePtr = nodes.data();
+			const auto n = nodes.size();
+			const auto* rowPtr = rows.data();
+			const auto rowCount = rows.size();
+			std::size_t i{};
 			std::size_t discovered = 1;
 			std::size_t row{};
 			std::uint32_t begin{};
-			for (std::size_t i = 0; i < nodes.size(); ++i) {
-				if (i >= discovered) return false;
-				const auto end = row < rows.size() && rows[row].ordinal == i ? rows[row++].end : begin;
+			while (row < rowCount) {
+				const auto r = rowPtr[row++];
+				const auto leafLimit = (std::min)(static_cast<std::size_t>(r.ordinal), discovered);
+				if (!InspectLeafRun(nodePtr, i, leafLimit, inspect)) return false;
+				if (i < r.ordinal || i >= discovered) return false;
+				const auto end = r.end;
 				const auto check = [&](std::size_t count, auto childAt) {
 					if (count != end - begin) return false;
 					for (std::size_t child = 0; child < count; ++child) {
@@ -415,16 +474,19 @@ namespace InstanceTopology
 						if (index == nullIndex) {
 							if (live) return false;
 						} else {
-							if (!live || index >= nodes.size() || index > discovered || live != nodes[index]) return false;
+							if (!live || index >= n || index > discovered || live != nodePtr[index]) return false;
 							if (index == discovered) ++discovered;
 						}
 					}
 					return true;
 				};
-				if (!inspect(nodes[i], i, check)) return false;
+				if (!inspect(nodePtr[i], i, check)) return false;
+				++i;
 				begin = end;
 			}
-			return discovered == nodes.size() && row == rows.size();
+			const auto tailLimit = (std::min)(n, discovered);
+			if (!InspectLeafRun(nodePtr, i, tailLimit, inspect)) return false;
+			return i == n && discovered == n && row == rowCount;
 		}
 
 		struct Row

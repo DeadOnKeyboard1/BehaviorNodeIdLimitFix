@@ -951,6 +951,28 @@ int main()
 		"The in-memory topology did not save once the disk became writable");
 	require(Store(bakedDirectory).Preload(16, Store::Clock::now() + 5s, cancelled, nullptr).baked == 1,
 		"Rebuilt topology could not be preloaded");
+	{
+		StateMachines newerMachines(bakedNodes);
+		newerMachines.Add(0);
+		newerMachines.Add(22);
+		const auto newerShape = newerMachines.Describe(bakedSignature.value);
+		const auto newerPlan = std::make_shared<const Entry>(newerMachines.Build(bakedSignature.value));
+		const GraphSlimming::Payload newerPayload{bakedPayload.links, newerPlan};
+		const Key newerKey{bakedKey.graph, newerShape.CacheVariant()};
+		require(corruptedRestart.Write(newerKey, *newerPlan) == WriteResult::saved, "Could not seed newer duplicate variant plan");
+		const auto newerClaim = corruptedRestart.ClaimTopology(newerKey, *newerPlan, Store::Clock::now() + 31s);
+		require(newerClaim.ticket && corruptedRestart.SaveTopology(newerKey, newerClaim.ticket, newerPayload),
+			"Could not save newer duplicate variant graph");
+		const auto newerFile = bakedDirectory / std::format("{:016x}-{:016x}.graph", newerKey.graph, newerKey.shape);
+		std::filesystem::last_write_time(newerFile, std::filesystem::file_time_type::clock::now() + 1h);
+		Store dedupRestart(bakedDirectory);
+		const auto dedup = dedupRestart.Preload(16, Store::Clock::now() + 5s, cancelled, nullptr);
+		const auto spec = dedupRestart.FindPrepared(bakedKey.graph);
+		const auto staleOlder = dedupRestart.Read(bakedKey);
+		require(dedup.prepared == 2 && dedup.baked == 1 && spec && spec->shape.CacheVariant() == newerKey.shape &&
+			spec->payload && staleOlder.prepared && !staleOlder.prepared->payload,
+			"Preload redundantly hydrated older duplicate graph topologies");
+	}
 	for (const auto& file : std::filesystem::directory_iterator(bakedDirectory)) std::filesystem::remove(file.path());
 	require(std::filesystem::remove(bakedDirectory), "Could not clean the portable replay test directory");
 
@@ -1082,6 +1104,25 @@ int main()
 			partial.Save(true, Store::Clock::now() + 5s, cancelled);
 			require(remaining == 0 && !fullListing && !partial.saved, "A partial read accepted pruning of unchecked index entries");
 		}
+		{
+			const auto singleEntryDir = directory / "exact-boundary";
+			std::filesystem::create_directories(singleEntryDir);
+			{
+				std::ofstream singleFile(singleEntryDir / "only.hkx", std::ios::binary);
+				singleFile << "hkx";
+			}
+			const auto exactIndex = directory / "exact-boundary-index.bin";
+			AnimationPreload::DirectoryIndex exactBoundary(directory, exactIndex);
+			unsigned remaining = 1;
+			bool fullListing{};
+			const auto listed = exactBoundary.Read(singleEntryDir, Store::Clock::now() + 5s, cancelled, remaining, &fullListing);
+			exactBoundary.Save(true, Store::Clock::now() + 5s, cancelled);
+			require(listed && listed->size() == 1 && remaining == 0 && fullListing && exactBoundary.saved,
+				"Exact-budget single-entry directory read falsely marked complete listing as incomplete");
+			std::filesystem::remove(exactIndex);
+			std::filesystem::remove(singleEntryDir / "only.hkx");
+			std::filesystem::remove(singleEntryDir);
+		}
 		const auto refreshed = scanIndexed();
 		require(refreshed.scannedDirectories == 2 && refreshed.indexedDirectories + 2 == firstScan.scannedDirectories &&
 			refreshed.indexSaved && refreshed.behaviorFiles == 1 && refreshed.animationFiles == 3 && refreshed.bytes == 400,
@@ -1155,6 +1196,24 @@ int main()
 		require(loosePriority.behaviorFiles == 1 && loosePriority.animationFiles == 1 &&
 			loosePriority.bytes == 209 && loosePriority.selected == 3, "Nested OAR layout was missed or counted twice");
 		std::filesystem::remove(meshes / nestedOar);
+		{
+			const auto existingGraphDir = directory / "existing-topology";
+			Store existingStore(existingGraphDir);
+			require(existingStore.Write(bakedKey, *bakedPlan) == WriteResult::saved,
+				"Could not seed plan for existing-topology test");
+			const auto firstJob = existingStore.ClaimTopology(bakedKey, *bakedPlan);
+			require(firstJob.ticket && existingStore.SaveTopology(bakedKey, firstJob.ticket, bakedPayload),
+				"Could not write initial topology bundle");
+			Store reloadStore(existingGraphDir);
+			const auto reloadLookup = reloadStore.Read(bakedKey);
+			const auto verifyJob = reloadStore.ClaimTopology(bakedKey, *bakedPlan);
+			require(reloadLookup.entry && verifyJob.ticket &&
+				reloadStore.SaveTopology(bakedKey, verifyJob.ticket, bakedPayload) &&
+				reloadStore.ClaimTopology(bakedKey, *bakedPlan).saved,
+				"Buffered re-verification of an existing topology bundle failed");
+			for (const auto& file : std::filesystem::directory_iterator(existingGraphDir)) std::filesystem::remove(file.path());
+			std::filesystem::remove(existingGraphDir);
+		}
 	}
 	cancelled.store(true);
 	const auto stoppedAssets = AnimationPreload::Warm(meshes, 512, Store::Clock::now() + 5s, cancelled, nullptr);
@@ -1166,6 +1225,61 @@ int main()
 	std::ranges::sort(assetFolders, [](const auto& a, const auto& b) { return a.native().size() > b.native().size(); });
 	for (const auto& folder : assetFolders) std::filesystem::remove(folder);
 
+	{
+		std::atomic_bool active{false};
+		const auto prefDir = directory / "find-prepared-preference";
+		Store prefStore(prefDir);
+		const Key prefKey{0x55AA, bakedShape.CacheVariant()};
+		require(prefStore.Write(prefKey, *bakedPlan) == WriteResult::saved,
+			"Could not seed plan-only baseline for FindPrepared test");
+		const auto warmOnly = prefStore.Preload(4, Store::Clock::now() + 5s, active, nullptr);
+		const auto beforeOffline = prefStore.FindPrepared(prefKey.graph);
+		require(warmOnly.prepared == 1 && !warmOnly.baked && beforeOffline && !beforeOffline->payload,
+			"Expected ID-only preparation before offline admission");
+		require(prefStore.AdmitOffline(prefKey, bakedShape, GraphSlimming::Payload{bakedPayload}),
+			"Could not admit matching offline topology for FindPrepared test");
+		const auto preferred = prefStore.FindPrepared(prefKey.graph);
+		require(preferred && preferred->offline && preferred->payload &&
+			preferred->payload->links.SameLinks(bakedPayload.links),
+			"FindPrepared kept an ID-only fallback instead of using the matching offline topology");
+		prefStore.ResolvePreparedMismatch(prefKey.graph, *preferred, PreparedMismatch::topology);
+		const auto reverted = prefStore.FindPrepared(prefKey.graph);
+		require(reverted && !reverted->offline && !reverted->payload && reverted == beforeOffline,
+			"After rejecting offline topology, FindPrepared did not revert to the ID-only preparation");
+		for (const auto& file : std::filesystem::directory_iterator(prefDir)) std::filesystem::remove(file.path());
+		std::filesystem::remove(prefDir);
+	}
+	{
+		std::atomic_bool active{false};
+		const auto missingDir = directory / "nonexistent-parent/missing-child";
+		const auto pruneIndex = directory / "prune-missing.bin";
+		const auto existingDir = directory / "present-dir";
+		std::filesystem::create_directories(existingDir);
+		{
+			std::ofstream seedFile(existingDir / "a.hkx", std::ios::binary);
+			seedFile << "hkx";
+		}
+		{
+			AnimationPreload::DirectoryIndex seedPrune(directory, pruneIndex);
+			unsigned remaining = 8;
+			require(seedPrune.Read(existingDir, Store::Clock::now() + 5s, active, remaining) != nullptr,
+				"Could not seed directory index for missing-path test");
+			seedPrune.Save(false, Store::Clock::now() + 5s, active);
+			require(seedPrune.saved, "Could not save initial prune test index");
+		}
+		{
+			AnimationPreload::DirectoryIndex missingRead(directory, pruneIndex);
+			unsigned remaining = 8;
+			bool full{};
+			require(!missingRead.Read(missingDir, Store::Clock::now() + 5s, active, remaining, &full) && !full,
+				"Reading a missing subpath unexpectedly returned entries");
+			missingRead.Save(true, Store::Clock::now() + 5s, active);
+			require(missingRead.saved, "ERROR_PATH_NOT_FOUND falsely marked scan incomplete and blocked pruning");
+		}
+		std::filesystem::remove(pruneIndex);
+		std::filesystem::remove(existingDir / "a.hkx");
+		std::filesystem::remove(existingDir);
+	}
 	for (const auto& file : std::filesystem::directory_iterator(directory)) std::filesystem::remove(file.path());
 	require(std::filesystem::remove(directory), "Cache test directory could not be cleaned up");
 	std::cout << checks << " graph-policy checks passed\n";

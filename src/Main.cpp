@@ -45,7 +45,7 @@ namespace
 	{
 		GraphSlimming::Settings settings;
 		try {
-			const auto directory = std::filesystem::path(REL::Module::get().filePath().data()).parent_path();
+			const auto directory = std::filesystem::path(REL::Module::get().filePath()).parent_path();
 			if (directory.is_absolute()) {
 				std::ifstream input(directory / "Data/SKSE/Plugins/BehaviorNodeIdLimitFix.ini", std::ios::binary);
 				if (input) settings = GraphSlimming::ReadSettings(input);

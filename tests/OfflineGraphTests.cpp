@@ -283,6 +283,26 @@ int main()
 		stop.store(true);
 		Require(OfflineGraph::Analyze(file, stop).status == Status::cancelled && prepare().interrupted,
 			"Cancellation did not stop offline preparation");
+		stop.store(false);
+		{
+			auto cleanPadded = Fixture();
+			// Append 19 bytes of 0xFF padding directly inside __data__ objects table and update exports/imports/end section bounds.
+			std::uint32_t dataStart{}, endOff{};
+			std::memcpy(&dataStart, cleanPadded.data() + 180, sizeof(dataStart));
+			std::memcpy(&endOff, cleanPadded.data() + 204, sizeof(endOff));
+			constexpr std::uint32_t extraPad = 19;
+			cleanPadded.insert(cleanPadded.end(), extraPad, static_cast<char>(0xFF));
+			endOff += extraPad;
+			for (std::size_t hdrOff : {196u, 200u, 204u}) Put(cleanPadded, hdrOff, endOff);
+			Require(OfflineGraph::Analyze(cleanPadded, stop).status == Status::planned,
+				"8-byte padding scanner rejected valid unaligned 0xFF trailing padding");
+			for (std::size_t i = 0; i < extraPad; ++i) {
+				cleanPadded[dataStart + endOff - extraPad + i] = static_cast<char>(0xFE);
+				Require(OfflineGraph::Analyze(cleanPadded, stop).status == Status::unsupported,
+					"8-byte padding scanner missed non-0xFF corruption at byte offset");
+				cleanPadded[dataStart + endOff - extraPad + i] = static_cast<char>(0xFF);
+			}
+		}
 		fs::remove(cacheFile);
 		fs::remove(cache);
 		fs::remove(source);

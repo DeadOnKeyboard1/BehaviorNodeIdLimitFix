@@ -6,8 +6,8 @@ NOTICE — Third-Party & Upstream Notices
    CommonLibSSE-NG linking and modding exceptions (see EXCEPTIONS.md).
 
 2. CommonLibSSE-NG
-   Built against alandtse/CommonLibSSE-NG v16.7.0
-   (commit 0174fa6c22c59a1bbd89dd01fae6d09d3f2aaef8), licensed under GPL-3.0-or-later
+   Built against alandtse/CommonLibSSE-NG v19.0.0
+   (commit 645723cf22c207e648db86b7170429eada48bad6), licensed under GPL-3.0-or-later
    with Modding Exception and GPL-3.0 Linking Exception (EXCEPTIONS.md).
    Incorporates original CommonLibSSE work (Copyright (c) 2018 Ryan-rsm-McKenzie, MIT).
 

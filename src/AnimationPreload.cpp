@@ -258,8 +258,8 @@ namespace AnimationPreload
 				alreadySelected.clear();
 				animations.excluded = nullptr;
 				priority.fileCap = fileLimit;
-				priority.scanRemaining = animations.scanRemaining;
-				priority.depthLimited = animations.depthLimited;
+				priority.scanRemaining = (std::min)(priority.scanRemaining, animations.scanRemaining);
+				priority.depthLimited |= animations.depthLimited;
 				priority.files.reserve(priority.files.size() + animations.files.size());
 				for (auto& path : animations.files) priority.files.push_back(std::move(path));
 				warmBatch(priority, false);

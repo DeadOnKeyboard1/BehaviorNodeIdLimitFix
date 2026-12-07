@@ -104,13 +104,40 @@ namespace
 		while (!bytes.empty()) {
 			if (stopped()) return {};
 			const auto chunk = bytes.substr(0, ioChunkBytes);
-			for (const auto byte : chunk) {
-				hash ^= static_cast<unsigned char>(byte);
-				hash *= 1099511628211ULL;
+			const auto* p = reinterpret_cast<const unsigned char*>(chunk.data());
+			std::size_t n = chunk.size();
+			for (; n >= 8; n -= 8, p += 8) {
+				hash = (hash ^ p[0]) * 1099511628211ULL;
+				hash = (hash ^ p[1]) * 1099511628211ULL;
+				hash = (hash ^ p[2]) * 1099511628211ULL;
+				hash = (hash ^ p[3]) * 1099511628211ULL;
+				hash = (hash ^ p[4]) * 1099511628211ULL;
+				hash = (hash ^ p[5]) * 1099511628211ULL;
+				hash = (hash ^ p[6]) * 1099511628211ULL;
+				hash = (hash ^ p[7]) * 1099511628211ULL;
+			}
+			for (std::size_t i = 0; i < n; ++i) {
+				hash = (hash ^ p[i]) * 1099511628211ULL;
 			}
 			bytes.remove_prefix(chunk.size());
 		}
 		return hash;
+	}
+
+	std::wstring RelativeKey(const Path& path, const Path& root)
+	{
+		const auto& full = path.native();
+		const auto& base = root.native();
+		if (full.size() > base.size() + 1 && !base.empty() && full.starts_with(base)) {
+			const auto sep = full[base.size()];
+			if (sep == L'\\' || sep == L'/') {
+				const std::wstring_view tail(full.data() + base.size() + 1, full.size() - (base.size() + 1));
+				if (tail.find(L'/') == tail.npos && tail.find(L"..") == tail.npos) {
+					return std::wstring(tail);
+				}
+			}
+		}
+		return path.lexically_relative(root).native();
 	}
 }
 
@@ -147,19 +174,24 @@ namespace AnimationPreload
 			(deadline != (Clock::time_point::max)() && Clock::now() >= deadline); };
 		try {
 			if (stopped()) return;
-			std::error_code error;
-			if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(file, error)) || error) return;
-			std::ifstream input(file, std::ios::binary | std::ios::ate);
-			const auto length = static_cast<std::streamoff>(input.tellg());
-			if (length < static_cast<std::streamoff>(headerBytes) || length > static_cast<std::streamoff>(maxEncodedBytes)) return;
-			if (!input.seekg(0) || stopped()) return;
-			const auto size = static_cast<std::size_t>(length);
+			const HANDLE handle = CreateFileW(file.c_str(), GENERIC_READ,
+				FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+				FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+			if (handle == INVALID_HANDLE_VALUE) return;
+			const std::unique_ptr<void, decltype(&CloseHandle)> closeFile(handle, CloseHandle);
+			BY_HANDLE_FILE_INFORMATION info{};
+			if (GetFileType(handle) != FILE_TYPE_DISK || !GetFileInformationByHandle(handle, &info) ||
+				(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return;
+			const auto fileSize = (std::uint64_t{info.nFileSizeHigh} << 32) | info.nFileSizeLow;
+			if (fileSize < headerBytes || fileSize > maxEncodedBytes) return;
+			const auto size = static_cast<std::size_t>(fileSize);
 			const auto buffer = std::make_unique_for_overwrite<char[]>(size);
 			for (std::size_t offset = 0; offset < size;) {
 				if (stopped()) return;
-				const auto chunk = (std::min)(ioChunkBytes, size - offset);
-				if (!input.read(buffer.get() + offset, static_cast<std::streamsize>(chunk))) return;
-				offset += chunk;
+				const auto chunk = static_cast<DWORD>((std::min)(ioChunkBytes, size - offset));
+				DWORD read{};
+				if (!ReadFile(handle, buffer.get() + offset, chunk, &read, nullptr) || !read) return;
+				offset += read;
 			}
 			std::string_view bytes(buffer.get(), size);
 			if (!bytes.starts_with(magic)) return;
@@ -214,7 +246,7 @@ namespace AnimationPreload
 			return {};
 		}
 		const auto stamp = file.empty() ? Stamp{} : Identify(path);
-		auto key = stamp.change ? path.lexically_relative(root).native() : std::wstring{};
+		auto key = stamp.change ? RelativeKey(path, root) : std::wstring{};
 		const bool cacheable = key.size() <= maxPathChars && ValidRelativePath(key);
 		const auto known = cacheable ? snapshots.find(key) : snapshots.end();
 		if (known != snapshots.end() && known->second.stamp == stamp) {
@@ -239,12 +271,14 @@ namespace AnimationPreload
 		WIN32_FIND_DATAW item{};
 		const HANDLE handle = FindFirstFileW((path / L"*").c_str(), &item);
 		if (handle == INVALID_HANDLE_VALUE) {
-			incompleteRead |= GetLastError() != ERROR_FILE_NOT_FOUND;
+			const auto error = GetLastError();
+			incompleteRead |= error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND;
 			return {};
 		}
 		const std::unique_ptr<void, decltype(&FindClose)> closeDirectory(handle, FindClose);
 		auto items = std::make_shared<List>();
 		auto encodedBytes = TextBytes(key) + sizeof(Stamp) + sizeof(std::uint32_t);
+		bool storable = cacheable;
 		++scanned;
 		do {
 			if (!remaining || stopped()) {
@@ -257,24 +291,25 @@ namespace AnimationPreload
 			if (item.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
 			const bool directory = (item.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
 			if (directory || IsHkx(name)) {
+				if (name.size() > maxNameChars) storable = false;
 				encodedBytes += TextBytes(name) + sizeof(std::uint8_t);
 				items->push_back({std::wstring(name), directory});
 			}
 		} while (FindNextFileW(handle, &item));
-		if (GetLastError() != ERROR_NO_MORE_FILES || !remaining || stopped()) {
+		if (GetLastError() != ERROR_NO_MORE_FILES || stopped()) {
 			incompleteRead = true;
 			return items;
 		}
-		if (stamp.change && (cacheable || fullyRead) && Identify(path) != stamp) {
+		if (stamp.change && (storable || fullyRead) && Identify(path) != stamp) {
 			incompleteRead = true;
 			return items;
 		}
 		if (fullyRead) *fullyRead = file.empty() || stamp.change;
-		if (cacheable && (snapshots.size() < maxWorkingFolders || known != snapshots.end())) {
+		if (storable && (snapshots.size() < maxWorkingFolders || known != snapshots.end())) {
 			const auto order = known != snapshots.end() && known->second.visitOrder ? known->second.visitOrder : ++visitSequence;
 			snapshots.insert_or_assign(std::move(key), Snapshot{stamp, items, encodedBytes, order});
 			dirty = true;
-		} else if (cacheable) {
+		} else if (storable) {
 			limited = true;
 		}
 		return items;
@@ -347,27 +382,43 @@ namespace AnimationPreload
 				return;
 			}
 			std::memcpy(data.data() + magic.size(), &*checksum, sizeof(*checksum));
-			std::error_code error;
-			std::filesystem::create_directories(file.parent_path(), error);
-			if (error) return;
+			struct RemoveTemporary
+			{
+				const Path& target;
+				bool ownsFile{};
+				~RemoveTemporary()
+				{
+					if (!ownsFile) return;
+					std::error_code cleanupError;
+					std::filesystem::remove(target, cleanupError);
+				}
+			};
+			static std::atomic<std::uint64_t> saveSequence{};
 			auto temporary = file;
 			temporary += L"." + std::to_wstring(GetCurrentProcessId()) + L"." +
-				std::to_wstring(Clock::now().time_since_epoch().count()) + L".tmp";
+				std::to_wstring(saveSequence.fetch_add(1, std::memory_order_relaxed)) + L".tmp";
+			RemoveTemporary cleanup{temporary};
 			std::ofstream output(temporary, std::ios::binary | std::ios::noreplace);
-			if (!output) return;
+			if (!output) {
+				std::error_code error;
+				std::filesystem::create_directories(file.parent_path(), error);
+				if (error) return;
+				output.clear();
+				output.open(temporary, std::ios::binary | std::ios::noreplace);
+				if (!output) return;
+			}
+			cleanup.ownsFile = true;
 			output.write(data.data(), static_cast<std::streamsize>(data.size()));
 			output.close();
-			if (output && !stopped()) {
-				std::filesystem::rename(temporary, file, error);
-				if (!error) {
-					saved = true;
-					savedChecksum = checksum;
-					savedBytes = data.size();
-					dirty = false;
-					return;
-				}
+			if (output && !stopped() &&
+				MoveFileExW(temporary.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+				cleanup.ownsFile = false;
+				saved = true;
+				savedChecksum = checksum;
+				savedBytes = data.size();
+				dirty = false;
+				return;
 			}
-			std::filesystem::remove(temporary, error);
 		} catch (const std::exception&) {
 		}
 	}

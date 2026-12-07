@@ -37,10 +37,10 @@ namespace GraphPlan
 		std::uint64_t value = 14695981039346656037ULL;
 		void Add(std::uint32_t input) noexcept
 		{
-			for (unsigned shift = 0; shift < 32; shift += 8) {
-				value ^= (input >> shift) & 0xFFu;
-				value *= 1099511628211ULL;
-			}
+			value = (value ^ (input & 0xFFu)) * 1099511628211ULL;
+			value = (value ^ ((input >> 8) & 0xFFu)) * 1099511628211ULL;
+			value = (value ^ ((input >> 16) & 0xFFu)) * 1099511628211ULL;
+			value = (value ^ ((input >> 24) & 0xFFu)) * 1099511628211ULL;
 		}
 
 		void AddEmptyNode() noexcept
@@ -191,11 +191,21 @@ namespace GraphPlan
 		template <class IsMachine>
 		void Observe(std::size_t ordinal, IsMachine isMachine)
 		{
-			if (matching) {
-				matching = ordinal == prefix && ordinal < ids.size() && isMachine() == (ids[ordinal] != invalidId);
-				if (matching) ++prefix;
-			}
+			bool unused{};
+			(void)ObserveChecked(ordinal, isMachine, unused);
 		}
+
+		template <class IsMachine>
+		[[nodiscard]] bool ObserveChecked(std::size_t ordinal, IsMachine isMachine, bool& observedMachine)
+		{
+			if (!matching) return false;
+			observedMachine = isMachine();
+			matching = ordinal == prefix && ordinal < ids.size() && observedMachine == (ids[ordinal] != invalidId);
+			if (matching) ++prefix;
+			return true;
+		}
+
+		[[nodiscard]] bool IsMatching() const noexcept { return matching; }
 
 		[[nodiscard]] bool Matches(std::size_t nodes, std::uint64_t topology, std::uint64_t expectedTopology) const noexcept
 		{
@@ -215,7 +225,15 @@ namespace GraphPlan
 	class StateMachines
 	{
 	public:
-		explicit StateMachines(std::uint32_t a_nodes) : nodes(a_nodes), bits((a_nodes + 63u) / 64u, 0) {}
+		explicit StateMachines(std::uint32_t a_nodes = 0) : nodes(a_nodes), bits((a_nodes + 63u) / 64u, 0) {}
+
+		void EnsureNodes(std::uint32_t a_nodes)
+		{
+			if (a_nodes <= nodes) return;
+			nodes = a_nodes;
+			const auto neededWords = (a_nodes + 63u) / 64u;
+			if (bits.size() < neededWords) bits.resize(neededWords, 0);
+		}
 
 		void Add(std::uint32_t index) noexcept
 		{

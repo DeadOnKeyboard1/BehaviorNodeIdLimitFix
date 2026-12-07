@@ -3,6 +3,9 @@ cmake_minimum_required(VERSION 3.21)
 if(POLICY CMP0091)
     cmake_policy(SET CMP0091 NEW)
 endif()
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
 if(POLICY CMP0141)
     cmake_policy(SET CMP0141 NEW)
 endif()
@@ -14,7 +17,7 @@ set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "Embedded" CACHE STRING "" FORCE)
 
 project(
     BehaviorNodeIdLimitFix
-    VERSION 2.5.3
+    VERSION 2.5.5
     LANGUAGES CXX
 )
 
@@ -24,9 +27,23 @@ else()
     get_filename_component(TOOLCHAIN_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../_toolchain" ABSOLUTE)
 endif()
 
-set(COMMONLIB_ROOT "${TOOLCHAIN_ROOT}/CommonLibSSE-NG-v16.7.0" CACHE PATH "Path to CommonLibSSE-NG")
+if(NOT DEFINED COMMONLIB_ROOT OR "${COMMONLIB_ROOT}" STREQUAL "")
+    if(DEFINED ENV{SKSE_COMMONLIB_SOURCE_ROOT} AND EXISTS "$ENV{SKSE_COMMONLIB_SOURCE_ROOT}/CMakeLists.txt")
+        file(TO_CMAKE_PATH "$ENV{SKSE_COMMONLIB_SOURCE_ROOT}" _default_commonlib_root)
+    else()
+        set(_default_commonlib_root "${TOOLCHAIN_ROOT}/CommonLibSSE-NG-v19.0.0")
+    endif()
+    set(COMMONLIB_ROOT "${_default_commonlib_root}" CACHE PATH "Path to CommonLibSSE-NG")
+endif()
 if(NOT EXISTS "${COMMONLIB_ROOT}/CMakeLists.txt")
     message(FATAL_ERROR "CommonLibSSE-NG not found at: ${COMMONLIB_ROOT}")
+endif()
+
+if(NOT DEFINED FETCHCONTENT_SOURCE_DIR_COMMONLIB_SHARED OR "${FETCHCONTENT_SOURCE_DIR_COMMONLIB_SHARED}" STREQUAL "")
+    set(_cached_commonlib_shared "${TOOLCHAIN_ROOT}/cache/project-deps/dpf-commonlib-shared-def5f6c/commonlib-shared-def5f6c93db28d20307d8e55a62118fc1c4f0b6c")
+    if(EXISTS "${_cached_commonlib_shared}/CMakeLists.txt")
+        set(FETCHCONTENT_SOURCE_DIR_COMMONLIB_SHARED "${_cached_commonlib_shared}" CACHE PATH "Offline cached commonlib-shared source")
+    endif()
 endif()
 
 set(DEPS_ROOT "${TOOLCHAIN_ROOT}/skyrim_1_7_104_compat/deps-msvc1951" CACHE PATH "Path to prebuilt dependencies")
@@ -51,9 +68,10 @@ set(FETCHCONTENT_SOURCE_DIR_HDE64 "${TOOLCHAIN_ROOT}/minhook-v1.3.4" CACHE PATH 
 set(SKSE_SUPPORT_PATCH_SAFETY ON CACHE BOOL "" FORCE)
 set(COMMONLIB_PREBUILT OFF CACHE BOOL "" FORCE)
 set(COMMONLIB_ENABLE_IPO OFF CACHE BOOL "" FORCE)
-set(REX_OPTION_INI OFF CACHE BOOL "" FORCE)
-set(REX_OPTION_JSON OFF CACHE BOOL "" FORCE)
-set(REX_OPTION_TOML OFF CACHE BOOL "" FORCE)
+set(COMMONLIB_INI OFF CACHE BOOL "" FORCE)
+set(COMMONLIB_JSON OFF CACHE BOOL "" FORCE)
+set(COMMONLIB_TOML OFF CACHE BOOL "" FORCE)
+set(COMMONLIB_RANDOM OFF CACHE BOOL "" FORCE)
 set(SKSE_SUPPORT_XBYAK OFF CACHE BOOL "" FORCE)
 
 add_subdirectory("${COMMONLIB_ROOT}" "${CMAKE_BINARY_DIR}/commonlib" EXCLUDE_FROM_ALL)

@@ -120,7 +120,8 @@ namespace GraphPerformance
 		[[nodiscard]] HookSample Finish(bool externalTarget) const noexcept
 		{
 			if (!enabled) return {};
-			return {native, (Clock::now() - start) - native, nestedTime, nestedCalls, externalTarget};
+			const auto total = (std::max)(Duration{}, Clock::now() - start);
+			return {native, (std::max)(Duration{}, total - native), nestedTime, nestedCalls, externalTarget};
 		}
 
 	private:
@@ -171,6 +172,7 @@ namespace GraphPerformance
 
 	[[nodiscard]] bool Start();
 	void Record(Hook hook, Outcome outcome, HookSample sample) noexcept;
+	[[nodiscard]] bool HasDetailCapacity() noexcept;
 	[[nodiscard]] bool WantsDetail() noexcept;
 	void QueueDetail(std::chrono::system_clock::time_point time, std::string line) noexcept;
 }

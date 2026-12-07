@@ -17,11 +17,13 @@ namespace
 
 	GraphCache::Store& Cache()
 	{
-		static GraphCache::Store cache([] {
-			const auto path = std::filesystem::path(REL::Module::get().filePath().data()).parent_path();
+		// Process-lifetime singleton pinned by GET_MODULE_HANDLE_EX_FLAG_PIN: keep alive across CRT exit
+		// so detached worker callbacks cannot observe destroyed mutexes or hash maps at shutdown.
+		static auto* cache = new GraphCache::Store([] {
+			const auto path = std::filesystem::path(REL::Module::get().filePath()).parent_path();
 			return path.is_absolute() ? path / "Data/SKSE/Plugins/BehaviorNodeIdLimitFix/Cache" : std::filesystem::path{};
 		}());
-		return cache;
+		return *cache;
 	}
 
 	struct TopologyJob

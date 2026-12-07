@@ -70,10 +70,10 @@ namespace
 	const TransitionMap::RuntimeProfile* g_transitionMapProfile = nullptr;
 	HkMapInsertFn           g_hkMapInsert = nullptr;
 	RE::hkContainerHeapAllocator::Allocator* g_heapAllocator = nullptr;
-	PreSetupBehaviorGraphFn g_origPreSetup = nullptr;
-	InitNodeIdsFn           g_origInitNodeIds = nullptr;
-	bool g_preSetupExternalTarget{};
-	bool g_initNodeIdsExternalTarget{};
+	std::atomic<PreSetupBehaviorGraphFn> g_origPreSetup{nullptr};
+	std::atomic<InitNodeIdsFn>           g_origInitNodeIds{nullptr};
+	std::atomic_bool g_preSetupExternalTarget{false};
+	std::atomic_bool g_initNodeIdsExternalTarget{false};
 	std::mutex g_compactionMutex;
 
 	[[nodiscard]] std::uintptr_t DecodeCallRel32(std::uintptr_t a_callSite) noexcept
@@ -105,6 +105,7 @@ namespace
 	[[nodiscard]] CallBoundaries DecodeCalls(const std::uint8_t* a_bytes, std::size_t a_maxBytes) noexcept
 	{
 		CallBoundaries result;
+		a_maxBytes = (std::min)(a_maxBytes, CallBoundaries::kMaxBytes);
 		while (result.size < a_maxBytes) {
 			const auto offset = result.size;
 			const auto* instruction = a_bytes + offset;
@@ -333,8 +334,10 @@ namespace
 		}
 
 		// Co-load compatibility fallback: chain if another plugin already patched the expected `mov rcx, rsi; call initNodeIds` slot.
-		if (matchCount == 0 && decoded.calls[kPreferredOffset] && decoded.calls[0x68] &&
-			BytesEqual(bytes + 0x6D, { 0x48, 0x8B, 0xCE })) {
+		if (matchCount == 0 && kPreferredOffset >= 3 && kPreferredOffset + 12 <= scanLimit &&
+			decoded.calls[kPreferredOffset] &&
+			BytesEqual(bytes + 0x6D, { 0x48, 0x8B, 0xCE }) &&
+			BytesEqual(bytes + 0x75, { 0x48, 0x8B, 0x45, 0x68, 0x48, 0x85, 0xC0 })) {
 			const std::uintptr_t site = parentAddr + kPreferredOffset;
 			const std::uintptr_t chainedTarget = DecodeCallRel32(site);
 			if (IsLiveExecutableAddress(chainedTarget)) {
@@ -370,7 +373,7 @@ namespace
 
 		~TraversalLease()
 		{
-			constexpr std::size_t retainedBytes = 1u << 20;
+			constexpr std::size_t retainedBytes = 4u << 20;
 			auto& cached = ThreadTraversalBuffers();
 			const auto vectorBytes = []<class T>(const std::vector<T>& values) { return values.capacity() * sizeof(T); };
 			const auto used = vectorBytes(cached.nodes) + vectorBytes(cached.buckets) +
@@ -386,6 +389,7 @@ namespace
 			};
 			buffers.nodes.clear();
 			buffers.buckets.clear();
+			buffers.childScratch.clear();
 			buffers.links.Reset(false);
 			retainVector(cached.childScratch, buffers.childScratch);
 			retainVector(cached.buckets, buffers.buckets);
@@ -402,7 +406,7 @@ namespace
 
 		FlatNodeIndex(std::size_t a_initialBuckets, std::vector<std::uint32_t>& a_storage) : _buckets(a_storage)
 		{
-			const auto retained = a_initialBuckets >= 16384 ? (std::min)(_buckets.capacity(), std::size_t{1} << 17) : 0;
+			const auto retained = a_initialBuckets >= 16384 ? (std::min)(_buckets.capacity(), std::size_t{1} << 18) : 0;
 			const auto clamped = (std::min)((std::max)(a_initialBuckets, retained), kMaxBuckets);
 			std::size_t       cap = 16;
 			while (cap < clamped) {
@@ -491,58 +495,191 @@ namespace
 		}
 	};
 
+	struct VerifiedClass
+	{
+		const std::uintptr_t* table{};
+		std::uintptr_t classMethod{};
+
+		[[nodiscard]] bool Matches(const std::uintptr_t* vtable) const noexcept
+		{
+			return table && vtable == table && vtable[1] == classMethod;
+		}
+	};
+
 	struct LeafMethods
 	{
 		std::uintptr_t bound{};
 		std::uintptr_t children{};
-		const std::uintptr_t* clipTable{};
-		std::uintptr_t clipClassMethod{};
+		std::uintptr_t nullClassMethod{};
+		VerifiedClass clip{};
+		VerifiedClass evalExpr{};
+		VerifiedClass tweener{};
+		VerifiedClass modGen{};
+		std::uintptr_t modGenChildrenMethod{};
+		VerifiedClass stateMachine{};
+		VerifiedClass manualSelector{};
+		VerifiedClass blender{};
+		VerifiedClass modifierList{};
+		VerifiedClass behaviorRef{};
 
-		[[nodiscard]] bool IsVerifiedClip(const std::uintptr_t* table) const noexcept
+		[[nodiscard]] bool IsVerifiedNonMachineLeafBody(const std::uintptr_t* table) const noexcept
 		{
-			return clipTable && table == clipTable && table[1] == clipClassMethod;
+			return clip.Matches(table) || (nullClassMethod && table[1] == nullClassMethod) ||
+				evalExpr.Matches(table) || tweener.Matches(table);
+		}
+
+		[[nodiscard]] bool IsVerifiedNonMachineLeaf(const std::uintptr_t* table) const noexcept
+		{
+			return table && bound && children && table[8] == bound && table[9] == children &&
+				IsVerifiedNonMachineLeafBody(table);
+		}
+
+		[[nodiscard]] bool IsVerifiedModGenWithBound(const std::uintptr_t* table) const noexcept
+		{
+			return modGen.Matches(table) && table[9] == modGenChildrenMethod;
+		}
+
+		[[nodiscard]] bool IsVerifiedModGen(const std::uintptr_t* table) const noexcept
+		{
+			return table && modGen.Matches(table) && table[8] == bound && table[9] == modGenChildrenMethod;
+		}
+
+		[[nodiscard]] bool IsVerifiedStateMachine(const std::uintptr_t* table) const noexcept
+		{
+			return table && stateMachine.Matches(table);
+		}
+
+		[[nodiscard]] bool IsVerifiedKnownNonMachine(const std::uintptr_t* table) const noexcept
+		{
+			return IsVerifiedNonMachineLeafBody(table) || IsVerifiedModGen(table) ||
+				manualSelector.Matches(table) || blender.Matches(table) ||
+				modifierList.Matches(table) || behaviorRef.Matches(table);
 		}
 	};
 
-	LeafMethods VerifiedLeafMethods()
+	[[nodiscard]] const std::uintptr_t* ReadOnlyVtable(std::uintptr_t tableAddress, const REL::Segment& rdata, std::size_t minSlots) noexcept
 	{
-		static const bool verifiedRuntime = REL::Module::get().version() == REL::Version{1, 7, 104, 0};
-		if (!verifiedRuntime) return {};
-		// The clip-generator pair is constant bound 2 and a no-op getChildren
-		// on the primary EXE. Recheck the live bytes before skipping either call.
-		const auto tableAddress = RE::VTABLE_hkbClipGenerator[0].address();
-		const auto rdata = REL::Module::get().segment(REL::Segment::rdata);
 		if (tableAddress < rdata.address() || tableAddress - rdata.address() >= rdata.size() ||
-			rdata.size() - (tableAddress - rdata.address()) < 10 * sizeof(std::uintptr_t)) return {};
-		const auto* table = reinterpret_cast<const std::uintptr_t*>(tableAddress);
+			rdata.size() - (tableAddress - rdata.address()) < minSlots * sizeof(std::uintptr_t)) return nullptr;
+		return reinterpret_cast<const std::uintptr_t*>(tableAddress);
+	}
+
+	[[nodiscard]] std::optional<std::uintptr_t> DecodeClassTypeTarget(std::uintptr_t getClass) noexcept
+	{
+		if (ExecutableBytes(getClass, true) < 5 || *reinterpret_cast<const std::uint8_t*>(getClass) != 0xE9) return {};
+		const auto target = DecodeCallRel32(getClass);  // E9 uses the same rel32 encoding.
+		const auto* bytes = reinterpret_cast<const std::uint8_t*>(target);
+		if (ExecutableBytes(target, true) < 8 || !BytesEqual(bytes, {0x48, 0x8D, 0x05}) || bytes[7] != 0xC3) return {};
+		std::int32_t displacement{};
+		std::memcpy(&displacement, bytes + 3, sizeof(displacement));
+		return static_cast<std::uintptr_t>(static_cast<std::intptr_t>(target + 7) + displacement);
+	}
+
+	[[nodiscard]] bool IsVerifiedModGenChildren(std::uintptr_t fn) noexcept
+	{
+		constexpr std::size_t kExpectedBytes = 243;
+		constexpr std::uint64_t kMaskedFnv1a = 0xD156F7DA57BEDD90ULL;
+		if (ExecutableBytes(fn, true) < kExpectedBytes) return false;
+		const auto* bytes = reinterpret_cast<const std::uint8_t*>(fn);
+		// Reverify direct generator (+0x50) and modifier (+0x48) loads plus helper calls inside .text.
+		if (!BytesEqual(bytes + 0x5D, {0x48, 0x8B, 0x45, 0x50}) ||
+			!BytesEqual(bytes + 0xB2, {0x48, 0x8B, 0x45, 0x48}) ||
+			bytes[0x4B] != 0xE8 || bytes[0xA0] != 0xE8 ||
+			!IsExecutableTextAddress(DecodeCallRel32(fn + 0x4B)) ||
+			!IsExecutableTextAddress(DecodeCallRel32(fn + 0xA0))) return false;
+		std::array<std::uint8_t, kExpectedBytes> copy{};
+		std::memcpy(copy.data(), bytes, kExpectedBytes);
+		for (const std::size_t disp : {0x31u, 0x4Cu, 0x86u, 0xA1u}) {
+			std::memset(copy.data() + disp, 0, 4);
+		}
+		std::uint64_t hash = 14695981039346656037ULL;
+		for (const auto byte : copy) hash = (hash ^ byte) * 1099511628211ULL;
+		return hash == kMaskedFnv1a;
+	}
+
+	LeafMethods BuildVerifiedLeafMethods()
+	{
+		const auto runtime = REL::Module::get().version();
+		if (!TransitionMap::IsVerifiedRuntime({runtime[0], runtime[1], runtime[2], runtime[3]})) return {};
+		// Verify shared Havok leaf methods and hkbModifierGenerator/hkbStateMachine
+		// layouts against live .rdata/.text bytes before skipping virtual calls.
+		const auto rdata = REL::Module::get().segment(REL::Segment::rdata);
+		const auto* table = ReadOnlyVtable(RE::VTABLE_hkbClipGenerator[0].address(), rdata, 10);
+		if (!table) return {};
 		const auto bound = table[8];
 		const auto children = table[9];
 		if (ExecutableBytes(bound, true) < 6 || ExecutableBytes(children, true) < 3 ||
 			!BytesEqual(reinterpret_cast<const std::uint8_t*>(bound), {0xB8, 2, 0, 0, 0, 0xC3}) ||
 			!BytesEqual(reinterpret_cast<const std::uint8_t*>(children), {0xC2, 0, 0})) return {};
-		const auto getClass = table[1];
-		if (ExecutableBytes(getClass, true) >= 5 &&
-			*reinterpret_cast<const std::uint8_t*>(getClass) == 0xE9) {
-			const auto target = DecodeCallRel32(getClass);  // E9 uses the same rel32 encoding.
-			const auto* bytes = reinterpret_cast<const std::uint8_t*>(target);
-			if (ExecutableBytes(target, true) >= 8 && BytesEqual(bytes, {0x48, 0x8D, 0x05}) && bytes[7] == 0xC3) {
-				std::int32_t displacement{};
-				std::memcpy(&displacement, bytes + 3, sizeof(displacement));
-				const auto type = static_cast<std::uintptr_t>(static_cast<std::intptr_t>(target + 7) + displacement);
-				if (type != reinterpret_cast<std::uintptr_t>(g_stateMachineClass)) return {bound, children, table, getClass};
+
+		LeafMethods result{bound, children};
+		const auto smType = reinterpret_cast<std::uintptr_t>(g_stateMachineClass);
+		const auto verifyNonMachine = [&](std::uintptr_t vtableAddr, VerifiedClass& out) {
+			if (const auto* vt = ReadOnlyVtable(vtableAddr, rdata, 10); vt && vt[8] == bound && vt[9] == children) {
+				if (const auto type = DecodeClassTypeTarget(vt[1]); type && *type != smType) {
+					out = {vt, vt[1]};
+				}
+			}
+		};
+		const auto verifyNonMachineClass = [&](std::uintptr_t vtableAddr, VerifiedClass& out) {
+			if (const auto* vt = ReadOnlyVtable(vtableAddr, rdata, 2)) {
+				if (const auto type = DecodeClassTypeTarget(vt[1]); type && *type != smType) {
+					out = {vt, vt[1]};
+				}
+			}
+		};
+		verifyNonMachine(RE::VTABLE_hkbClipGenerator[0].address(), result.clip);
+		verifyNonMachine(RE::VTABLE_hkbEvaluateExpressionModifier[0].address(), result.evalExpr);
+		verifyNonMachine(RE::VTABLE_BSTweenerModifier[0].address(), result.tweener);
+		verifyNonMachineClass(RE::VTABLE_hkbManualSelectorGenerator[0].address(), result.manualSelector);
+		verifyNonMachineClass(RE::VTABLE_hkbBlenderGenerator[0].address(), result.blender);
+		verifyNonMachineClass(RE::VTABLE_hkbModifierList[0].address(), result.modifierList);
+		verifyNonMachineClass(RE::VTABLE_hkbBehaviorReferenceGenerator[0].address(), result.behaviorRef);
+		if (const auto* activeMod = ReadOnlyVtable(RE::VTABLE_BSIsActiveModifier[0].address(), rdata, 10);
+			activeMod && ExecutableBytes(activeMod[1], true) >= 3 &&
+			BytesEqual(reinterpret_cast<const std::uint8_t*>(activeMod[1]), {0x33, 0xC0, 0xC3})) {
+			result.nullClassMethod = activeMod[1];
+		}
+		if (const auto* modGen = ReadOnlyVtable(RE::VTABLE_hkbModifierGenerator[0].address(), rdata, 10);
+			modGen && modGen[8] == bound && IsVerifiedModGenChildren(modGen[9])) {
+			if (const auto mgType = DecodeClassTypeTarget(modGen[1]); mgType && *mgType != smType) {
+				result.modGen = {modGen, modGen[1]};
+				result.modGenChildrenMethod = modGen[9];
 			}
 		}
-		return {bound, children, nullptr};
+		if (const auto* stateMachine = ReadOnlyVtable(RE::VTABLE_hkbStateMachine[0].address(), rdata, 2)) {
+			if (const auto type = DecodeClassTypeTarget(stateMachine[1]); type && *type == smType) {
+				result.stateMachine = {stateMachine, stateMachine[1]};
+			}
+		}
+		return result;
 	}
 
-	bool IsStateMachine(RE::hkbNode* node, LeafMethods leaf, std::size_t& verifiedTypes)
+	const LeafMethods& VerifiedLeafMethods()
 	{
-		const auto* vtable = *reinterpret_cast<const std::uintptr_t* const*>(node);
-		if (leaf.IsVerifiedClip(vtable)) {
+		static const LeafMethods cached = BuildVerifiedLeafMethods();
+		return cached;
+	}
+
+	bool IsStateMachineWithVtable(RE::hkbNode* node, const std::uintptr_t* vtable,
+		const LeafMethods& leaf, std::size_t& verifiedTypes)
+	{
+		if (!vtable) return false;
+		if (leaf.IsVerifiedStateMachine(vtable)) {
+			++verifiedTypes;
+			return true;
+		}
+		if (leaf.IsVerifiedKnownNonMachine(vtable)) {
 			++verifiedTypes;
 			return false;
 		}
 		return node->GetClassType() == g_stateMachineClass;
+	}
+
+	bool IsStateMachine(RE::hkbNode* node, const LeafMethods& leaf, std::size_t& verifiedTypes)
+	{
+		const auto* vtable = *reinterpret_cast<const std::uintptr_t* const*>(node);
+		return IsStateMachineWithVtable(node, vtable, leaf, verifiedTypes);
 	}
 
 	class ChildEnumerator
@@ -552,13 +689,33 @@ namespace
 			largeChildren(scratch), analysis(ticket) {}
 
 		template <class Visit>
-		bool Read(RE::hkbNode* node, LeafMethods leaf, std::size_t& verifiedLeaves, Visit visit)
+		bool Read(RE::hkbNode* node, const LeafMethods& leaf, std::size_t& verifiedLeaves, Visit visit)
 		{
 			const auto* vtable = *reinterpret_cast<const std::uintptr_t* const*>(node);
+			return ReadWithVtable(node, vtable, leaf, verifiedLeaves, visit);
+		}
+
+		template <class Visit>
+		bool ReadWithVtable(RE::hkbNode* node, const std::uintptr_t* vtable,
+			const LeafMethods& leaf, std::size_t& verifiedLeaves, Visit visit)
+		{
 			if (!vtable || !vtable[8] || !vtable[9]) return false;
-			if (vtable[8] == leaf.bound && vtable[9] == leaf.children) {
-				++verifiedLeaves;
-				return visit(std::span<const NodeChildInfo>{});
+			if (vtable[8] == leaf.bound) {
+				if (vtable[9] == leaf.children) {
+					++verifiedLeaves;
+					return visit(std::span<const NodeChildInfo>{});
+				}
+				if (leaf.IsVerifiedModGenWithBound(vtable)) {
+					if (!analysis.IsCurrent()) return false;
+					const auto* raw = reinterpret_cast<const std::byte*>(node);
+					RE::hkbNode* gen{};
+					RE::hkbNode* mod{};
+					std::memcpy(&gen, raw + 0x50, sizeof(gen));
+					std::memcpy(&mod, raw + 0x48, sizeof(mod));
+					const std::array<NodeChildInfo, 2> fast{{{gen, nullptr}, {mod, nullptr}}};
+					++verifiedLeaves;
+					return visit(std::span<const NodeChildInfo>{fast.data(), mod ? 2u : 1u});
+				}
 			}
 			using GetMaxNumChildren = std::int32_t (*)(RE::hkbNode*, std::int32_t);
 			using GetChildren = void (*)(RE::hkbNode*, std::int32_t, NodeChildrenInfo&);
@@ -610,35 +767,68 @@ namespace
 	};
 
 	template <bool classifyFirst = true, class Check>
-	bool VerifyCachedNode(RE::hkbNode* node, bool expectedMachine, ChildEnumerator& children, LeafMethods leaf,
+	bool VerifyCachedNode(RE::hkbNode* node, bool expectedMachine, ChildEnumerator& children, const LeafMethods& leaf,
 		std::size_t& verifiedLeaves, std::size_t& verifiedTypes, const GraphLifecycle::Analyses::Ticket& analysis, Check check)
 	{
 		if (!analysis.IsCurrent()) return false;
-		if (leaf.clipTable) {
-			const auto* vtable = *reinterpret_cast<const std::uintptr_t* const*>(node);
-			if (leaf.IsVerifiedClip(vtable) && vtable[8] == leaf.bound && vtable[9] == leaf.children) {
+		const auto* vtable = *reinterpret_cast<const std::uintptr_t* const*>(node);
+		if (vtable && leaf.bound && vtable[8] == leaf.bound) {
+			if (vtable[9] == leaf.children && leaf.IsVerifiedNonMachineLeafBody(vtable)) {
 				// The verified methods have no callbacks and this node never supplies a child.
 				++verifiedTypes;
 				++verifiedLeaves;
 				return !expectedMachine && check(0, [](std::size_t) -> RE::hkbNode* { return nullptr; });
 			}
+			if (leaf.IsVerifiedModGenWithBound(vtable)) {
+				++verifiedTypes;
+				if (expectedMachine) return false;
+				++verifiedLeaves;
+				const auto* raw = reinterpret_cast<const std::byte*>(node);
+				RE::hkbNode* fast[2]{};
+				std::memcpy(&fast[0], raw + 0x50, sizeof(fast[0]));
+				std::memcpy(&fast[1], raw + 0x48, sizeof(fast[1]));
+				const std::size_t count = fast[1] ? 2 : 1;
+				return check(count, [&fast](std::size_t index) { return fast[index]; });
+			}
 		}
 		const auto matchLinks = [&] {
-			return children.Read(node, leaf, verifiedLeaves, [&](std::span<const NodeChildInfo> live) {
+			return children.ReadWithVtable(node, vtable, leaf, verifiedLeaves, [&](std::span<const NodeChildInfo> live) {
 				return check(live.size(), [&](std::size_t index) { return live[index].node; });
 			});
 		};
 		if constexpr (classifyFirst) {
-			return IsStateMachine(node, leaf, verifiedTypes) == expectedMachine && analysis.IsCurrent() && matchLinks();
+			return IsStateMachineWithVtable(node, vtable, leaf, verifiedTypes) == expectedMachine &&
+				analysis.IsCurrent() && matchLinks();
 		} else {
-			return matchLinks() && analysis.IsCurrent() && IsStateMachine(node, leaf, verifiedTypes) == expectedMachine;
+			return matchLinks() && analysis.IsCurrent() &&
+				IsStateMachineWithVtable(node, vtable, leaf, verifiedTypes) == expectedMachine;
 		}
 	}
 
+	struct TraversalClassification
+	{
+		GraphPlan::StateMachines machines;
+		std::size_t classifiedUntil{};
+		bool seeded{};
+
+		void SeedPrefix(std::span<const std::uint32_t> prefixMachines, std::size_t confirmedCount, std::uint32_t nodeTotal)
+		{
+			machines.EnsureNodes(nodeTotal);
+			if (seeded) return;
+			seeded = true;
+			for (const auto ordinal : prefixMachines) {
+				if (ordinal >= confirmedCount) break;
+				machines.Add(ordinal);
+			}
+			classifiedUntil = confirmedCount;
+		}
+	};
+
 	bool CollectReachableNodes(
-		RE::hkbNode* root, TraversalBuffers& storage, FlatNodeIndex& visited, std::size_t first, LeafMethods leaf,
+		RE::hkbNode* root, TraversalBuffers& storage, FlatNodeIndex& visited, std::size_t first, const LeafMethods& leaf,
 		GraphPlan::Signature& signature, std::size_t& verifiedLeaves, bool foldEmptyNodes,
-		GraphPlan::PreparedCheck& prepared, std::size_t& verifiedTypes, const GraphLifecycle::Analyses::Ticket& analysis)
+		GraphPlan::PreparedCheck& prepared, std::span<const std::uint32_t> prefixMachines,
+		TraversalClassification& classification, std::size_t& verifiedTypes, const GraphLifecycle::Analyses::Ticket& analysis)
 	{
 		auto& nodes = storage.nodes;
 		ChildEnumerator children(storage.childScratch, analysis);
@@ -652,9 +842,14 @@ namespace
 		};
 		for (std::size_t i = first; i < nodes.size(); ++i) {
 			if (!analysis.IsCurrent()) return false;
-			prepared.Observe(i, [&] { return IsStateMachine(nodes[i], leaf, verifiedTypes); });
+			auto* const node = nodes[i];
+			const auto* vtable = *reinterpret_cast<const std::uintptr_t* const*>(node);
+			bool observedIsMachine{};
+			const bool observedByPrepared = prepared.ObserveChecked(i, [&] {
+				return IsStateMachineWithVtable(node, vtable, leaf, verifiedTypes);
+			}, observedIsMachine);
 			if (!analysis.IsCurrent()) return false;
-			const bool valid = children.Read(nodes[i], leaf, verifiedLeaves, [&](std::span<const NodeChildInfo> live) {
+			const bool valid = children.ReadWithVtable(node, vtable, leaf, verifiedLeaves, [&](std::span<const NodeChildInfo> live) {
 				if (live.empty()) {
 					if (!foldEmptyNodes) signature.Add(0);
 					++emptyNodes;
@@ -673,13 +868,33 @@ namespace
 				return true;
 			});
 			if (!valid) return false;
+			if (!prepared.IsMatching() && nodes.size() > kGraphNodeThreshold) {
+				if (!classification.seeded) {
+					classification.SeedPrefix(prefixMachines, (std::max)(first, prepared.VerifiedPrefix()),
+						static_cast<std::uint32_t>(nodes.size()));
+				} else {
+					classification.machines.EnsureNodes(static_cast<std::uint32_t>(nodes.size()));
+				}
+				for (; classification.classifiedUntil < i; ++classification.classifiedUntil) {
+					if (!analysis.IsCurrent()) return false;
+					if (IsStateMachine(nodes[classification.classifiedUntil], leaf, verifiedTypes)) {
+						classification.machines.Add(static_cast<std::uint32_t>(classification.classifiedUntil));
+					}
+				}
+				if (classification.classifiedUntil == i) {
+					const bool isMachine = observedByPrepared ? observedIsMachine :
+						IsStateMachineWithVtable(node, vtable, leaf, verifiedTypes);
+					if (isMachine) classification.machines.Add(static_cast<std::uint32_t>(i));
+					classification.classifiedUntil = i + 1;
+				}
+			}
 		}
 		flushEmptyNodes();
 		return analysis.IsCurrent();
 	}
 
 	bool ReplayTopology(RE::hkbNode* root, TraversalBuffers& storage, const GraphCache::PreparedPlan& prepared,
-		FlatNodeIndex& visited, std::size_t& verified, LeafMethods leaf, std::size_t& verifiedLeaves, std::size_t& verifiedTypes,
+		FlatNodeIndex& visited, std::size_t& verified, const LeafMethods& leaf, std::size_t& verifiedLeaves, std::size_t& verifiedTypes,
 		const GraphLifecycle::Analyses::Ticket& analysis)
 	{
 		auto& nodes = storage.nodes;
@@ -722,22 +937,41 @@ namespace
 		return capacity;
 	}
 
+	template <class VisitRange>
+	bool VisitAssignedNodes(std::size_t n, const std::vector<std::uint32_t>& stateMachines, VisitRange visit) noexcept
+	{
+		std::size_t cursor{};
+		for (std::size_t sm = 0; sm < stateMachines.size(); ++sm) {
+			const auto target = static_cast<std::size_t>(stateMachines[sm]);
+			if (target < cursor || target >= n) return false;
+			if (!visit(cursor, target, kInvalidNodeId)) return false;
+			if (!visit(target, target + 1, static_cast<std::uint16_t>(sm))) return false;
+			cursor = target + 1;
+		}
+		return visit(cursor, n, kInvalidNodeId);
+	}
+
 	bool IDsMatch(const RE::hkbBehaviorGraph& graph,
 		const std::vector<RE::hkbNode*>& nodes, const std::vector<std::uint32_t>& stateMachines,
 		std::span<const std::uint16_t> preparedIds)
 	{
 		const auto count = static_cast<std::int16_t>(stateMachines.size());
 		if (graph.numStaticNodes != count || graph.nextUniqueID != count || graph.uniqueIDPool.size() != 0) return false;
+		const auto n = nodes.size();
+		const auto* nodePtr = nodes.data();
 		if (!preparedIds.empty()) {
-			return std::ranges::equal(nodes, preparedIds, {}, &RE::hkbNode::id);
+			const auto* expected = preparedIds.data();
+			for (std::size_t i = 0; i < n; ++i) {
+				if (nodePtr[i]->id != expected[i]) return false;
+			}
+			return true;
 		}
-		std::size_t next{};
-		for (std::size_t i = 0; i < nodes.size(); ++i) {
-			auto expected = kInvalidNodeId;
-			if (next < stateMachines.size() && stateMachines[next] == i) expected = static_cast<std::uint16_t>(next++);
-			if (nodes[i]->id != expected) return false;
-		}
-		return true;
+		return VisitAssignedNodes(n, stateMachines, [nodePtr](std::size_t begin, std::size_t end, std::uint16_t expected) noexcept {
+			for (std::size_t i = begin; i < end; ++i) {
+				if (nodePtr[i]->id != expected) return false;
+			}
+			return true;
+		});
 	}
 
 	struct ProcessedGraph
@@ -755,7 +989,7 @@ namespace
 		}
 	};
 
-	using InstanceCache = InstanceTopology::Cache<const RE::hkbBehaviorGraph*, ProcessedGraph>;
+	using InstanceCache = InstanceTopology::Cache<const RE::hkbBehaviorGraph*, ProcessedGraph, 16>;
 	InstanceCache processedGraphs;
 	GraphLifecycle::Analyses graphAnalyses;
 	GraphSlimming::Engine optimizer;
@@ -898,20 +1132,22 @@ namespace
 		}
 
 		const auto applyNodeIds = [&] {
+			const auto n = nodes.size();
+			auto* const* nodePtr = nodes.data();
 			const auto writeId = [&](RE::hkbNode* node, auto id) {
 				if (node->id == id) return;
 				node->id = id;
 				++metrics.idsWritten;
 			};
 			if (!preparedIds.empty()) {
-				for (std::size_t i = 0; i < nodes.size(); ++i) writeId(nodes[i], preparedIds[i]);
+				const auto* ids = preparedIds.data();
+				for (std::size_t i = 0; i < n; ++i) writeId(nodePtr[i], ids[i]);
 				return;
 			}
-			std::uint16_t next{};
-			for (std::size_t i = 0; i < nodes.size(); ++i) {
-				const bool isStateMachine = next < stateMachines.size() && stateMachines[next] == i;
-				writeId(nodes[i], isStateMachine ? next++ : kInvalidNodeId);
-			}
+			(void)VisitAssignedNodes(n, stateMachines, [&](std::size_t begin, std::size_t end, std::uint16_t assigned) noexcept {
+				for (std::size_t i = begin; i < end; ++i) writeId(nodePtr[i], assigned);
+				return true;
+			});
 		};
 		if (mapMatches) {
 			metrics.tableReused = true;
@@ -992,7 +1228,7 @@ namespace
 		const auto& options = GraphSlimming::Options();
 		const auto initSequence = nativeInitSequence;
 		const auto start = options.performanceLogging ? Clock::now() : Clock::time_point{};
-		const auto leaf = VerifiedLeafMethods();
+		const auto& leaf = VerifiedLeafMethods();
 		ChildEnumerator children(childScratch, *identity.analysis);
 		std::size_t verifiedLeaves{};
 		std::size_t verifiedClipTypes{};
@@ -1084,25 +1320,33 @@ namespace
 				graph->rootGenerator.get() != root || graph->globalTransitionData.get() != transitionData) return Outcome::changed;
 		}
 		using Clock = std::chrono::steady_clock;
-		const auto micros = [](auto start) {
-			return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
+		const bool measureDetail = options.performanceLogging && GraphPerformance::HasDetailCapacity();
+		const auto micros = [measureDetail](auto startTime) {
+			return measureDetail ? std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - startTime).count() : 0;
 		};
-		const auto start = Clock::now();
+		const auto nowIfMeasuring = [measureDetail] {
+			return measureDetail ? Clock::now() : Clock::time_point{};
+		};
+		const auto start = nowIfMeasuring();
 		auto& nodes = traversal.buffers.nodes;
 		auto& trace = traversal.buffers.links;
 		const bool persistentTopology = options.persistentCache && options.adaptivePreloading;
 		const auto startupPlan = persistentTopology ? GraphCache::FindPrepared(name) : nullptr;
 		const auto preparedIds = startupPlan ? startupPlan->IDs() : std::span<const std::uint16_t>{};
 		const bool hasTopology = startupPlan && startupPlan->payload;
-		const auto leaf = largeHint || hasTopology ? VerifiedLeafMethods() : LeafMethods{};
+		const auto& leaf = VerifiedLeafMethods();
 		GraphPlan::Signature signature;
 		std::size_t verifiedLeaves{};
 		std::size_t verifiedClipTypes{};
-		nodes.reserve(hasTopology ? preparedIds.size() : (largeHint ? 16384 : 512));
-		FlatNodeIndex visited(hasTopology ? preparedIds.size() * 2 : (largeHint ? 16384 : 1024), traversal.buffers.buckets);
+		const auto nodeHint = !preparedIds.empty() ?
+			(std::min)(preparedIds.size(), std::size_t{262'144}) :
+			(largeHint ? std::size_t{32768} : std::size_t{512});
+		nodes.reserve(nodeHint);
+		FlatNodeIndex visited(nodeHint * 2, traversal.buffers.buckets);
 		std::optional<bool> replay;
 		std::size_t replayPrefix{};
 		std::size_t verifiedPrefix{};
+		TraversalClassification classification;
 		if (hasTopology) {
 			try {
 				replay = ReplayTopology(root, traversal.buffers, *startupPlan, visited, replayPrefix,
@@ -1114,6 +1358,8 @@ namespace
 		if (!analysis.IsCurrent()) return Outcome::changed;
 		const bool topologyHit = replay.value_or(false);
 		bool startupHit = topologyHit;
+		const auto prefixMachines = startupPlan ?
+			std::span<const std::uint32_t>{startupPlan->entry->stateMachines} : std::span<const std::uint32_t>{};
 		if (!topologyHit) {
 			trace.Reset(options.instanceFastPath || persistentTopology);
 			// All published pointers came from matching edges, even if a later
@@ -1122,7 +1368,7 @@ namespace
 			GraphPlan::PreparedCheck startupCheck(startupPlan && !startupPlan->offline ?
 				preparedIds : std::span<const std::uint16_t>{}, replayPrefix);
 			if (!CollectReachableNodes(root, traversal.buffers, visited, replayPrefix, leaf, signature, verifiedLeaves,
-				options.Optimize(), startupCheck, verifiedClipTypes, analysis)) {
+				options.Optimize(), startupCheck, prefixMachines, classification, verifiedClipTypes, analysis)) {
 				if (!analysis.IsCurrent()) return Outcome::changed;
 				logger::warn("[{}] '{}' could not be traversed completely. Skipping compaction.", source, name);
 				return Outcome::blocked;
@@ -1144,15 +1390,14 @@ namespace
 			shape = startupPlan->shape;
 			lookup = {GraphCache::Result::hit, startupPlan->entry, GraphCache::Origin::preloaded, false, !startupPlan->offline};
 		} else {
-			const auto classificationStart = Clock::now();
-			GraphPlan::StateMachines machines(static_cast<std::uint32_t>(nodes.size()));
-			if (verifiedPrefix) {
-				for (const auto ordinal : startupPlan->entry->stateMachines) {
-					if (ordinal >= verifiedPrefix) break;
-					machines.Add(ordinal);
-				}
+			const auto classificationStart = nowIfMeasuring();
+			if (!classification.seeded) {
+				classification.SeedPrefix(prefixMachines, verifiedPrefix, static_cast<std::uint32_t>(nodes.size()));
+			} else {
+				classification.machines.EnsureNodes(static_cast<std::uint32_t>(nodes.size()));
 			}
-			for (auto i = static_cast<std::uint32_t>(verifiedPrefix); i < nodes.size(); ++i) {
+			auto& machines = classification.machines;
+			for (auto i = static_cast<std::uint32_t>(classification.classifiedUntil); i < nodes.size(); ++i) {
 				if (!analysis.IsCurrent()) return Outcome::changed;
 				if (IsStateMachine(nodes[i], leaf, verifiedClipTypes)) machines.Add(i);
 			}
@@ -1162,7 +1407,7 @@ namespace
 			}
 			shape = machines.Describe(signature.value);
 			classificationUs = micros(classificationStart);
-			const auto offlineStart = Clock::now();
+			const auto offlineStart = nowIfMeasuring();
 			if (persistentTopology && trace.Complete(nodes.size())) {
 				auto offline = GraphCache::FindOffline(name, shape);
 				if (offline && machines.Matches(*offline->entry, shape.topology) &&
@@ -1174,17 +1419,19 @@ namespace
 			}
 			validationUs = micros(offlineStart);
 			if (!hit && options.persistentCache) {
-				const auto cacheReadStart = Clock::now();
+				const auto cacheReadStart = nowIfMeasuring();
 				lookup = GraphCache::Read(name, shape);
 				cacheReadUs = micros(cacheReadStart);
-				const auto validationStart = Clock::now();
+				const auto validationStart = nowIfMeasuring();
 				hit = lookup.entry && machines.Matches(*lookup.entry, shape.topology);
 				validationUs += micros(validationStart);
 			}
 			if (!hit) {
-				const auto analysisStart = Clock::now();
+				const auto analysisStart = options.performanceLogging ? Clock::now() : Clock::time_point{};
 				fresh = machines.Build(shape.topology);
-				fresh.analysisMicros = static_cast<std::uint32_t>(std::min<std::int64_t>(micros(analysisStart), 60'000'000));
+				fresh.analysisMicros = options.performanceLogging ?
+					static_cast<std::uint32_t>(std::min<std::int64_t>(
+						std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - analysisStart).count(), 60'000'000)) : 0u;
 			}
 		}
 		const auto* verifiedAlternative = !startupHit && hit ? lookup.prepared.get() : nullptr;
@@ -1229,34 +1476,37 @@ namespace
 		}
 
 		const auto analysisUs = micros(start);
-		const auto applyStart = Clock::now();
+		const auto applyStart = nowIfMeasuring();
 		CommitMetrics commit;
 		const auto applied = ApplyGraphPlan(*graph, identity, nodes, plan.stateMachines, commit, nullptr, assignment);
-		const auto applyUs = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - applyStart - commit.lockWait).count();
+		const auto applyUs = measureDetail ?
+			std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - applyStart - commit.lockWait).count() : 0;
 		if (!ReportApplyResult(applied, source, name)) {
 			if (applied == ApplyResult::graphChanged) return Outcome::changed;
 			if (applied == ApplyResult::idsInUse) return Outcome::idsInUse;
 			return Outcome::blocked;
 		}
-		const auto cacheWriteStart = Clock::now();
+		const auto cacheWriteStart = nowIfMeasuring();
 		auto writeResult = GraphCache::WriteResult::skipped;
 		const bool attemptWrite = options.persistentCache &&
 			(!hit || legacy || lookup.retryWrite);
 		// A confirmed offline plan uses the background combined-topology writer
 		// after commit. The standalone plan remains available for retry.
+		std::shared_ptr<const GraphPlan::Entry> legacyPlan;
 		if (hit && legacy) {
 			// The older measurement covered different work. Keep its valid plan,
 			// but start the timing baseline anew for this schema.
 			auto migrated = plan;
 			migrated.analysisMicros = 0;
-			writeResult = GraphCache::Write(name, shape, migrated);
+			legacyPlan = std::make_shared<const GraphPlan::Entry>(std::move(migrated));
+			writeResult = GraphCache::Write(name, shape, *legacyPlan);
 		} else if (attemptWrite) {
 			writeResult = GraphCache::Write(name, shape, plan);
 		}
 		const auto writeUs = micros(cacheWriteStart);
 		const auto machineCount = plan.stateMachines.size();
 		const auto planUs = fresh.analysisMicros;
-		const auto optimizationStart = Clock::now();
+		const auto optimizationStart = nowIfMeasuring();
 		GraphSlimming::Preparation prepared;
 		bool resident{};
 		if (topologyHit || trace.Complete(nodeCount)) {
@@ -1268,13 +1518,8 @@ namespace
 					const auto bytes = payload->CapacityBytes();
 					prepared = {payload, bytes, bytes, true, payload->links.IsPacked()};
 				} else {
-					std::shared_ptr<const GraphPlan::Entry> verifiedPlan = lookup.entry;
+					std::shared_ptr<const GraphPlan::Entry> verifiedPlan = legacyPlan ? std::move(legacyPlan) : lookup.entry;
 					if (!hit) verifiedPlan = std::make_shared<const GraphPlan::Entry>(std::move(fresh));
-					else if (legacy) {
-						auto migrated = plan;
-						migrated.analysisMicros = 0;
-						verifiedPlan = std::make_shared<const GraphPlan::Entry>(std::move(migrated));
-					}
 					prepared = optimizer.Prepare(shape, std::move(trace), std::move(verifiedPlan), options);
 				}
 				const bool topologyPersisted = persistentTopology && GraphCache::QueueTopology(name, shape, prepared.payload);
@@ -1328,6 +1573,9 @@ namespace
 		} catch (const std::bad_alloc&) {
 			logger::error("[{}] Not enough memory to complete BehaviorNodeIdLimitFix processing.", source);
 			return Outcome::blocked;
+		} catch (const std::exception& error) {
+			logger::error("[{}] Unexpected error during BehaviorNodeIdLimitFix processing ({}).", source, error.what());
+			return Outcome::blocked;
 		}
 	}
 
@@ -1337,9 +1585,10 @@ namespace
 		GraphPerformance::HookTiming timing(logging);
 		const auto outcome = TryCompact(a_character ? a_character->behaviorGraph.get() : nullptr, "BShkbLink");
 		timing.BeginNative();
-		const bool result = g_origPreSetup(a_config, a_character, a_callback);
+		const auto orig = g_origPreSetup.load(std::memory_order_acquire);
+		const bool result = orig ? orig(a_config, a_character, a_callback) : false;
 		timing.EndNative();
-		if (logging) GraphPerformance::Record(GraphPerformance::Hook::preSetup, outcome, timing.Finish(g_preSetupExternalTarget));
+		if (logging) GraphPerformance::Record(GraphPerformance::Hook::preSetup, outcome, timing.Finish(g_preSetupExternalTarget.load(std::memory_order_relaxed)));
 		return result;
 	}
 
@@ -1351,12 +1600,14 @@ namespace
 		{
 			NativeInitialization initializing(a_graph);
 			timing.BeginNative();
-			g_origInitNodeIds(a_graph);
+			if (const auto orig = g_origInitNodeIds.load(std::memory_order_acquire)) {
+				orig(a_graph);
+			}
 			timing.EndNative();
 			initializing.MarkCompleted();
 		}
 		const auto outcome = TryCompact(a_graph, "initNodeIds");
-		if (logging) GraphPerformance::Record(GraphPerformance::Hook::initNodeIds, outcome, timing.Finish(g_initNodeIdsExternalTarget));
+		if (logging) GraphPerformance::Record(GraphPerformance::Hook::initNodeIds, outcome, timing.Finish(g_initNodeIdsExternalTarget.load(std::memory_order_relaxed)));
 	}
 }
 
@@ -1364,8 +1615,8 @@ namespace Hooks
 {
 	bool Install()
 	{
-		static bool s_installed = false;
-		if (s_installed) {
+		static std::atomic_bool s_installed{false};
+		if (s_installed.load(std::memory_order_acquire)) {
 			return true;
 		}
 
@@ -1443,18 +1694,27 @@ namespace Hooks
 			logger::error("BehaviorNodeIdLimitFix could not validate independent hook predecessors.");
 			return false;
 		}
-		g_origPreSetup = reinterpret_cast<PreSetupBehaviorGraphFn>(predecessor1);
-		g_origInitNodeIds = reinterpret_cast<InitNodeIdsFn>(predecessor2);
-		g_preSetupExternalTarget = !IsExecutableTextAddress(predecessor1);
-		g_initNodeIdsExternalTarget = !IsExecutableTextAddress(predecessor2);
-		(void)trampoline.write_call<5>(*hook1Site, Thunk_PreSetupBehaviorGraph);
-		(void)trampoline.write_call<5>(*hook2Site, Thunk_InitNodeIds);
+		g_preSetupExternalTarget.store(!IsExecutableTextAddress(predecessor1), std::memory_order_relaxed);
+		g_initNodeIdsExternalTarget.store(!IsExecutableTextAddress(predecessor2), std::memory_order_relaxed);
+		g_origPreSetup.store(reinterpret_cast<PreSetupBehaviorGraphFn>(predecessor1), std::memory_order_release);
+		g_origInitNodeIds.store(reinterpret_cast<InitNodeIdsFn>(predecessor2), std::memory_order_release);
+		const auto written1 = trampoline.write_call<5>(*hook1Site, Thunk_PreSetupBehaviorGraph);
+		const auto written2 = trampoline.write_call<5>(*hook2Site, Thunk_InitNodeIds);
+		if (written1 != predecessor1 && IsLiveExecutableAddress(written1)) {
+			g_origPreSetup.store(reinterpret_cast<PreSetupBehaviorGraphFn>(written1), std::memory_order_release);
+			g_preSetupExternalTarget.store(!IsExecutableTextAddress(written1), std::memory_order_relaxed);
+		}
+		if (written2 != predecessor2 && IsLiveExecutableAddress(written2)) {
+			g_origInitNodeIds.store(reinterpret_cast<InitNodeIdsFn>(written2), std::memory_order_release);
+			g_initNodeIdsExternalTarget.store(!IsExecutableTextAddress(written2), std::memory_order_relaxed);
+		}
+		(void)VerifiedLeafMethods();
 
-		s_installed = true;
+		s_installed.store(true, std::memory_order_release);
 		logger::info("Installed Hook 1 (BShkbLink_PostNodeIds_PreSetup) at 0x{:X} -> orig 0x{:X}.",
-			*hook1Site, reinterpret_cast<std::uintptr_t>(g_origPreSetup));
+			*hook1Site, reinterpret_cast<std::uintptr_t>(g_origPreSetup.load(std::memory_order_relaxed)));
 		logger::info("Installed Hook 2 (hkbBehaviorGraph_InitNodeIds) at 0x{:X} -> orig 0x{:X}.",
-			*hook2Site, reinterpret_cast<std::uintptr_t>(g_origInitNodeIds));
+			*hook2Site, reinterpret_cast<std::uintptr_t>(g_origInitNodeIds.load(std::memory_order_relaxed)));
 
 		return true;
 	}

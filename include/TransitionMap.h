@@ -36,6 +36,11 @@ namespace TransitionMap
 		return nullptr;
 	}
 
+	[[nodiscard]] constexpr bool IsVerifiedRuntime(RuntimeVersion version) noexcept
+	{
+		return FindRuntimeProfile(version) != nullptr;
+	}
+
 	[[nodiscard]] inline bool MatchesVerifiedInsert(const RuntimeProfile& profile, std::span<const std::uint8_t> code) noexcept
 	{
 		if (code.size() != profile.insertBytes) return false;
@@ -82,25 +87,31 @@ namespace TransitionMap
 			(static_cast<std::uint32_t>(table.numElemsAndFlags) & ~borrowed) != count) return false;
 		if (!buckets) return true;
 
-		std::bitset<GraphPlan::nodeThreshold> seen;
+		const std::size_t words = (count + 63) / 64;
+		std::array<std::uint64_t, (GraphPlan::nodeThreshold + 63) / 64> seen;
+		std::fill_n(seen.data(), words, std::uint64_t{0});
 		std::size_t occupied{};
 		std::size_t first{};
 		const auto mask = buckets - 1;
+		const auto* elem = table.elem;
 		if (checkProbes) {
-			while (first < buckets && table.elem[first].key != emptyKey) ++first;
+			while (first < buckets && elem[first].key != emptyKey) ++first;
 			if (first == buckets) return false;
 		}
 		auto precedingEmpty = first;
 		for (std::size_t i = 0; i < buckets; ++i) {
 			const auto slot = (first + i) & mask;
-			const auto [key, value] = table.elem[slot];
+			const auto [key, value] = elem[slot];
 			if (key == emptyKey) {
 				precedingEmpty = slot;
 				continue;
 			}
-			if (key >= count || seen[key] || valueAt(key) != value) return false;
+			if (key >= count) return false;
+			auto& seenWord = seen[key >> 6];
+			const auto seenBit = std::uint64_t{1} << (key & 63u);
+			if ((seenWord & seenBit) || valueAt(key) != value) return false;
 			if (checkProbes && !GraphPlan::ReachableMapSlot(key, slot, precedingEmpty, mask)) return false;
-			seen.set(key);
+			seenWord |= seenBit;
 			++occupied;
 		}
 		return occupied == count;

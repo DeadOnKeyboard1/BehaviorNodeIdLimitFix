@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.5.5
+
+- Update build baseline to CommonLibSSE-NG v19.0.0 (`SE` + `AE` Flatrim, `commonlib-shared` pinned at `def5f6c93db28d20307d8e55a62118fc1c4f0b6c`) and integrate portable `SKSEBuildStandard` (`Build.bat`, `skse-build.json`, `build-hooks/prebuild.ps1`) with deterministic privacy build flags.
+- Extend statically verified vtable leaf/non-machine fast-paths (`BSTweenerModifier`, `hkbManualSelectorGenerator`, `hkbBlenderGenerator`, `hkbModifierList`, `hkbBehaviorReferenceGenerator`) across Skyrim `1.5.97.0`, `1.6.1170.0`, and `1.7.104.0`, fuse state-machine classification into a single traversal pass above 32,766 nodes, expand the instance fast-path cache to 16 entries (64 MiB shared cap), and harden atomic hook chaining and `VerifyCachedNode` reads.
+- Fix `GraphCacheStore::FindPrepared` fallback priority (prefer verified payload/unique offline topology before ID-only fallback), prune deleted HKX roots on `ERROR_PATH_NOT_FOUND`, keep telemetry/cache singletons destruction-safe across shutdown, fix interactive progress dialog cursor loading and duration clamping, and optimize offline HKX packfile lookup with a flat open-addressed map and unrolled FNV-1a hashing.
+- Extend unit tests (`BehaviorGraphPlan`, `BehaviorOfflineGraph`, `BehaviorSlimming`) for prepared plan selection order, missing directory index pruning, concurrent invalidations, and offline admission limits.
+
 ## 2.5.3
 
 - Harden Havok graph and transition-map commits by verifying the native table header, complete writable bucket span, live native insert function fingerprint, and active/recycled node-ID invariants before publishing replacements or ID assignments.
