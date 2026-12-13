@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cwchar>
 #include <memory>
+#include <span>
 #include <string_view>
 #include <unordered_set>
 #include <vector>
@@ -14,6 +15,7 @@
 namespace
 {
 	using AnimationPreload::Clock;
+	using AnimationPreload::DirectoryIndex;
 	using Path = std::filesystem::path;
 	using namespace std::chrono_literals;
 	constexpr unsigned fileLimit = 65535;
@@ -27,6 +29,12 @@ namespace
 		return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) &&
 			!(attributes & FILE_ATTRIBUTE_REPARSE_POINT);
 	}
+
+	struct CachedListing
+	{
+		std::shared_ptr<const DirectoryIndex::List> entries;
+		bool complete{};
+	};
 
 	struct PriorityCoverage
 	{
@@ -70,11 +78,13 @@ namespace
 			else coverage.partial |= files.size() != before;
 		}
 
-		void ScanOar(const Path& animations, PriorityCoverage& coverage)
+		void ScanOar(const Path& animations, PriorityCoverage& coverage, CachedListing* cached = nullptr)
 		{
 			if (Done() || !IsPlainDirectory(animations / L"OpenAnimationReplacer")) return;
-			const auto entries = index.Read(animations, deadline, stop, scanRemaining);
+			bool fullyRead{};
+			const auto entries = index.Read(animations, deadline, stop, scanRemaining, &fullyRead);
 			if (!entries) return;
+			if (cached && fullyRead && !Done()) *cached = {entries, true};
 			for (const auto& entry : *entries) {
 				if (entry.directory && _wcsicmp(entry.name.c_str(), L"OpenAnimationReplacer") == 0) {
 					ScanPriority(animations / entry.name, maxDepth - 1, coverage);
@@ -82,14 +92,10 @@ namespace
 			}
 		}
 
-		bool Scan(const Path& path, unsigned depth = maxDepth, bool shallow = false)
+		bool ConsumeEntries(const Path& path, const DirectoryIndex::List& entries, bool fullyRead,
+			unsigned depth = maxDepth, bool shallow = false)
 		{
-			if (covered && covered->contains(path.native())) return true;
-			if (Done()) return false;
-			bool fullyRead{};
-			const auto entries = index.Read(path, deadline, stop, scanRemaining, &fullyRead);
-			if (!entries) return false;
-			for (const auto& entry : *entries) {
+			for (const auto& entry : entries) {
 				if (Interrupted()) return false;
 				if (entry.directory) {
 					if (shallow) continue;
@@ -106,6 +112,34 @@ namespace
 			}
 			return fullyRead && !Done();
 		}
+
+		std::shared_ptr<const DirectoryIndex::List> ScanShallowWithListing(const Path& path, bool& complete)
+		{
+			complete = false;
+			if (covered && covered->contains(path.native())) {
+				complete = true;
+				return {};
+			}
+			if (Done()) return {};
+			bool fullyRead{};
+			const auto entries = index.Read(path, deadline, stop, scanRemaining, &fullyRead);
+			if (!entries) return {};
+			complete = ConsumeEntries(path, *entries, fullyRead, 0, true);
+			return entries;
+		}
+
+		bool Scan(const Path& path, unsigned depth = maxDepth, bool shallow = false, const CachedListing* cached = nullptr)
+		{
+			if (covered && covered->contains(path.native())) return true;
+			if (Done()) return false;
+			if (cached && cached->entries && cached->complete) {
+				return ConsumeEntries(path, *cached->entries, true, depth, shallow);
+			}
+			bool fullyRead{};
+			const auto entries = index.Read(path, deadline, stop, scanRemaining, &fullyRead);
+			if (!entries) return false;
+			return ConsumeEntries(path, *entries, fullyRead, depth, shallow);
+		}
 	};
 
 	// Keep the I/O buffered. The system file cache can service a later open of
@@ -116,13 +150,14 @@ namespace
 		bool complete{};
 	};
 
-	ReadResult WarmFile(const Path& path, std::uint64_t budget, std::array<std::byte, 128 * 1024>& buffer,
+	ReadResult WarmFile(const Path& path, std::uint64_t budget, std::span<std::byte> buffer,
 		const std::atomic_bool& stop, Clock::time_point deadline, HkxTiming::Stats* stats) noexcept
 	{
 		HkxTiming::File timing(stats);
 		const auto openStart = timing.Now();
 		const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
-			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+			FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
 		timing.Opened(openStart, file != INVALID_HANDLE_VALUE);
 		if (file == INVALID_HANDLE_VALUE) return {};
 		const std::unique_ptr<void, decltype(&CloseHandle)> closeFile(file, CloseHandle);
@@ -174,7 +209,9 @@ namespace AnimationPreload
 			if (!budget || !meshes.is_absolute() || !IsPlainDirectory(meshes)) return summary;
 			DirectoryIndex index(meshes, indexFile, &stop, deadline);
 			if (stopped()) return {.interrupted = true};
-			std::array<std::byte, 128 * 1024> buffer;
+			constexpr std::size_t readBufferBytes = 512u * 1024u;
+			auto ioStorage = std::make_unique_for_overwrite<std::byte[]>(readBufferBytes);
+			const std::span<std::byte> buffer(ioStorage.get(), readBufferBytes);
 			const auto warmBatch = [&](const Catalog& catalog, bool behavior) {
 				const auto selected = static_cast<unsigned>(catalog.files.size());
 				summary.catalogLimited |= !catalog.Complete();
@@ -203,28 +240,56 @@ namespace AnimationPreload
 			Catalog behaviors{index, stop, deadline};
 			const auto actors = meshes / L"actors";
 			std::vector<Path> actorsToScan;
-			const auto character = actors / L"character";
-			if (IsPlainDirectory(actors) && IsPlainDirectory(character)) actorsToScan.push_back(character);
-			if (const auto entries = index.Read(actors, behaviors.deadline, stop, behaviors.scanRemaining)) {
-				for (const auto& entry : *entries) {
-					if (behaviors.Interrupted()) break;
-					if (entry.directory && _wcsicmp(entry.name.c_str(), L"character") != 0) actorsToScan.push_back(actors / entry.name);
+			if (IsPlainDirectory(actors)) {
+				if (const auto entries = index.Read(actors, behaviors.deadline, stop, behaviors.scanRemaining)) {
+					for (const auto& entry : *entries) {
+						if (entry.directory && _wcsicmp(entry.name.c_str(), L"character") == 0) {
+							actorsToScan.push_back(actors / entry.name);
+							break;
+						}
+					}
+					for (const auto& entry : *entries) {
+						if (behaviors.Interrupted()) break;
+						if (entry.directory && _wcsicmp(entry.name.c_str(), L"character") != 0) actorsToScan.push_back(actors / entry.name);
+					}
 				}
 			}
-			std::vector<Path> actorRoots;
-			actorRoots.reserve(actorsToScan.size() * 2);
-			for (auto& actor : actorsToScan) {
-				if (behaviors.Interrupted()) break;
-				auto firstPerson = actor / L"_1stperson";
-				const bool hasFirstPerson = IsPlainDirectory(firstPerson);
-				actorRoots.push_back(std::move(actor));
-				if (hasFirstPerson) actorRoots.push_back(std::move(firstPerson));
-			}
-			for (const auto& root : actorRoots) {
+			const auto hasSubdir = [](const DirectoryIndex::List& entries, const wchar_t* target) noexcept {
+				return std::ranges::any_of(entries, [target](const auto& item) noexcept {
+					return item.directory && _wcsicmp(item.name.c_str(), target) == 0;
+				});
+			};
+			struct AnimationTarget
+			{
+				Path root;
+				bool hasAnimations{};
+			};
+			std::vector<AnimationTarget> animationRoots;
+			animationRoots.reserve(actorsToScan.size() * 2);
+			const auto scanActorRoot = [&](auto& self, const Path& root, bool checkFirstPerson) -> void {
+				if (behaviors.Done()) return;
+				bool listedComplete{};
+				const auto entries = behaviors.ScanShallowWithListing(root, listedComplete);
+				if (!entries) {
+					animationRoots.push_back({root, false});
+					return;
+				}
+				const bool verifiedListing = listedComplete;
+				const bool hasAnim = !verifiedListing || hasSubdir(*entries, L"animations");
+				animationRoots.push_back({root, hasAnim});
+				for (const auto* folder : {L"behaviors", L"characters", L"characters female"}) {
+					if (!verifiedListing || hasSubdir(*entries, folder)) behaviors.Scan(root / folder);
+				}
+				for (const auto* folder : {L"character assets", L"character assets female"}) {
+					if (!verifiedListing || hasSubdir(*entries, folder)) behaviors.Scan(root / folder, 0, true);
+				}
+				if (checkFirstPerson && (verifiedListing ? hasSubdir(*entries, L"_1stperson") : IsPlainDirectory(root / L"_1stperson"))) {
+					self(self, root / L"_1stperson", false);
+				}
+			};
+			for (const auto& actor : actorsToScan) {
 				if (behaviors.Done()) break;
-				behaviors.Scan(root, 0, true);
-				for (const auto* folder : {L"behaviors", L"characters", L"characters female"}) behaviors.Scan(root / folder);
-				for (const auto* folder : {L"character assets", L"character assets female"}) behaviors.Scan(root / folder, 0, true);
+				scanActorRoot(scanActorRoot, actor, true);
 			}
 			warmBatch(behaviors, true);
 			if (!summary.interrupted && !stopped() && summary.bytes < budget) {
@@ -234,8 +299,15 @@ namespace AnimationPreload
 				Catalog priority{index, stop, deadline};
 				priority.fileCap = fileLimit / 8;
 				PriorityCoverage coverage;
-				for (const auto& root : actorRoots) priority.ScanOar(root / L"animations", coverage);
-				priority.ScanPriority(meshes / L"OpenAnimationReplacer", maxDepth, coverage);
+				std::vector<CachedListing> oarAnimations(animationRoots.size());
+				for (std::size_t idx = 0; idx < animationRoots.size(); ++idx) {
+					if (animationRoots[idx].hasAnimations) {
+						priority.ScanOar(animationRoots[idx].root / L"animations", coverage, &oarAnimations[idx]);
+					}
+				}
+				const auto rootOar = meshes / L"OpenAnimationReplacer";
+				const bool hasRootOar = IsPlainDirectory(rootOar);
+				if (hasRootOar) priority.ScanPriority(rootOar, maxDepth, coverage);
 
 				std::unordered_set<std::wstring_view> alreadySelected;
 				if (coverage.partial) {
@@ -247,11 +319,13 @@ namespace AnimationPreload
 				animations.fileCap = fileLimit - static_cast<unsigned>(priority.files.size());
 				animations.excluded = coverage.partial ? &alreadySelected : nullptr;
 				animations.covered = coverage.roots.empty() ? nullptr : &coverage.roots;
-				for (const auto& root : actorRoots) {
+				for (std::size_t idx = 0; idx < animationRoots.size(); ++idx) {
 					if (animations.Done()) break;
-					animations.Scan(root / L"animations");
+					if (animationRoots[idx].hasAnimations) {
+						animations.Scan(animationRoots[idx].root / L"animations", maxDepth, false, &oarAnimations[idx]);
+					}
 				}
-				animations.Scan(meshes / L"OpenAnimationReplacer");
+				if (hasRootOar) animations.Scan(rootOar);
 				index.Save(behaviors.Complete() && animations.Complete(), deadline, stop);
 
 				// The set contains views of priority paths and must be discarded before moving those paths.

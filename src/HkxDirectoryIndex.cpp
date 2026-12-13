@@ -124,7 +124,7 @@ namespace
 		return hash;
 	}
 
-	std::wstring RelativeKey(const Path& path, const Path& root)
+	std::wstring_view RelativeKeyView(const Path& path, const Path& root, std::wstring& storage)
 	{
 		const auto& full = path.native();
 		const auto& base = root.native();
@@ -133,11 +133,40 @@ namespace
 			if (sep == L'\\' || sep == L'/') {
 				const std::wstring_view tail(full.data() + base.size() + 1, full.size() - (base.size() + 1));
 				if (tail.find(L'/') == tail.npos && tail.find(L"..") == tail.npos) {
-					return std::wstring(tail);
+					return tail;
 				}
 			}
 		}
-		return path.lexically_relative(root).native();
+		storage = path.lexically_relative(root).native();
+		return storage;
+	}
+
+	struct StampQuery
+	{
+		std::uint64_t volume{};
+		std::uint64_t fileId{};
+		std::int64_t creation{};
+		std::int64_t write{};
+		std::int64_t change{};
+		DWORD error{};
+		bool notPlain{};
+	};
+
+	StampQuery IdentifyDirectory(const Path& path) noexcept
+	{
+		const HANDLE directory = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+			FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+		if (directory == INVALID_HANDLE_VALUE) return {.error = GetLastError()};
+		const std::unique_ptr<void, decltype(&CloseHandle)> closeDirectory(directory, CloseHandle);
+		FILE_BASIC_INFO times{};
+		BY_HANDLE_FILE_INFORMATION id{};
+		if (!GetFileInformationByHandleEx(directory, FileBasicInfo, &times, sizeof(times))) return {.error = GetLastError()};
+		if (!PlainDirectory(times.FileAttributes)) return {.notPlain = true};
+		if (!times.ChangeTime.QuadPart) return {};
+		if (!GetFileInformationByHandle(directory, &id)) return {.error = GetLastError()};
+		return {id.dwVolumeSerialNumber, (std::uint64_t{id.nFileIndexHigh} << 32) | id.nFileIndexLow,
+			times.CreationTime.QuadPart, times.LastWriteTime.QuadPart, times.ChangeTime.QuadPart, ERROR_SUCCESS};
 	}
 }
 
@@ -154,18 +183,8 @@ namespace AnimationPreload
 
 	DirectoryIndex::Stamp DirectoryIndex::Identify(const Path& path) noexcept
 	{
-		const HANDLE directory = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
-			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-			FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-		if (directory == INVALID_HANDLE_VALUE) return {};
-		const std::unique_ptr<void, decltype(&CloseHandle)> closeDirectory(directory, CloseHandle);
-		FILE_BASIC_INFO times{};
-		BY_HANDLE_FILE_INFORMATION id{};
-		if (!GetFileInformationByHandleEx(directory, FileBasicInfo, &times, sizeof(times)) ||
-			!PlainDirectory(times.FileAttributes) || !times.ChangeTime.QuadPart ||
-			!GetFileInformationByHandle(directory, &id)) return {};
-		return {id.dwVolumeSerialNumber, (std::uint64_t{id.nFileIndexHigh} << 32) | id.nFileIndexLow,
-			times.CreationTime.QuadPart, times.LastWriteTime.QuadPart, times.ChangeTime.QuadPart};
+		const auto queried = IdentifyDirectory(path);
+		return {queried.volume, queried.fileId, queried.creation, queried.write, queried.change};
 	}
 
 	void DirectoryIndex::Load(const std::atomic_bool* stop, Clock::time_point deadline) noexcept
@@ -245,10 +264,12 @@ namespace AnimationPreload
 			incompleteRead = true;
 			return {};
 		}
-		const auto stamp = file.empty() ? Stamp{} : Identify(path);
-		auto key = stamp.change ? RelativeKey(path, root) : std::wstring{};
-		const bool cacheable = key.size() <= maxPathChars && ValidRelativePath(key);
-		const auto known = cacheable ? snapshots.find(key) : snapshots.end();
+		const auto queried = file.empty() ? StampQuery{} : IdentifyDirectory(path);
+		const Stamp stamp{queried.volume, queried.fileId, queried.creation, queried.write, queried.change};
+		std::wstring keyStorage;
+		const auto keyView = stamp.change ? RelativeKeyView(path, root, keyStorage) : std::wstring_view{};
+		const bool cacheable = stamp.change && keyView.size() <= maxPathChars && ValidRelativePath(keyView);
+		const auto known = cacheable ? snapshots.find(keyView) : snapshots.end();
 		if (known != snapshots.end() && known->second.stamp == stamp) {
 			if (!known->second.visitOrder) {
 				++reused;
@@ -258,15 +279,24 @@ namespace AnimationPreload
 			return known->second.items;
 		}
 		if (!stamp.change) {
-			const auto attributes = GetFileAttributesW(path.c_str());
-			if (!PlainDirectory(attributes)) {
-				if (attributes == INVALID_FILE_ATTRIBUTES) {
+			if (!file.empty()) {
+				if (queried.notPlain || queried.error == ERROR_FILE_NOT_FOUND || queried.error == ERROR_PATH_NOT_FOUND) return {};
+				if (!PlainDirectory(GetFileAttributesW(path.c_str()))) {
 					const auto error = GetLastError();
 					incompleteRead |= error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND;
+					return {};
 				}
-				return {};
+				incompleteRead = true;
+			} else {
+				const auto attributes = GetFileAttributesW(path.c_str());
+				if (!PlainDirectory(attributes)) {
+					if (attributes == INVALID_FILE_ATTRIBUTES) {
+						const auto error = GetLastError();
+						incompleteRead |= error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND;
+					}
+					return {};
+				}
 			}
-			if (!file.empty()) incompleteRead = true;
 		}
 		WIN32_FIND_DATAW item{};
 		const HANDLE handle = FindFirstFileW((path / L"*").c_str(), &item);
@@ -277,7 +307,7 @@ namespace AnimationPreload
 		}
 		const std::unique_ptr<void, decltype(&FindClose)> closeDirectory(handle, FindClose);
 		auto items = std::make_shared<List>();
-		auto encodedBytes = TextBytes(key) + sizeof(Stamp) + sizeof(std::uint32_t);
+		auto encodedBytes = TextBytes(keyView) + sizeof(Stamp) + sizeof(std::uint32_t);
 		bool storable = cacheable;
 		++scanned;
 		do {
@@ -307,6 +337,7 @@ namespace AnimationPreload
 		if (fullyRead) *fullyRead = file.empty() || stamp.change;
 		if (storable && (snapshots.size() < maxWorkingFolders || known != snapshots.end())) {
 			const auto order = known != snapshots.end() && known->second.visitOrder ? known->second.visitOrder : ++visitSequence;
+			std::wstring key = !keyStorage.empty() ? std::move(keyStorage) : std::wstring(keyView);
 			snapshots.insert_or_assign(std::move(key), Snapshot{stamp, items, encodedBytes, order});
 			dirty = true;
 		} else if (storable) {

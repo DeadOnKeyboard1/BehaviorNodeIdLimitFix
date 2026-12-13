@@ -1190,12 +1190,36 @@ int main()
 		for (const auto* asset : firstPersonAssets) std::filesystem::remove(meshes / asset);
 		std::filesystem::remove(meshes / "actors/character/animations/pack/new.hkx");
 
+		const auto beforeNested = AnimationPreload::Warm(meshes, 300, Store::Clock::now() + 5s, cancelled, nullptr);
 		constexpr auto nestedOar = "actors/character/animations/openanimationreplacer/pack/priority.hkx";
 		makeAsset(nestedOar, 17);
 		const auto loosePriority = AnimationPreload::Warm(meshes, 300, Store::Clock::now() + 5s, cancelled, nullptr);
 		require(loosePriority.behaviorFiles == 1 && loosePriority.animationFiles == 1 &&
-			loosePriority.bytes == 209 && loosePriority.selected == 3, "Nested OAR layout was missed or counted twice");
+			loosePriority.bytes == 209 && loosePriority.selected == 3 &&
+			loosePriority.scannedDirectories == beforeNested.scannedDirectories + 2,
+			"Nested OAR layout was missed, duplicated, or double-enumerated its parent animations folder");
 		std::filesystem::remove(meshes / nestedOar);
+		{
+			const auto noOarMeshes = directory / "no-oar-meshes";
+			const auto noOarIndex = directory / "no-oar-index.bin";
+			const auto creatureHkx = noOarMeshes / "actors/creature/_1stperson/behaviors/c.hkx";
+			std::filesystem::create_directories(creatureHkx.parent_path());
+			{
+				std::ofstream out(creatureHkx, std::ios::binary);
+				out << std::string(33, 'x');
+				require(static_cast<bool>(out), "Could not seed no-OAR _1stperson fixture");
+			}
+			const auto coldNoOar = AnimationPreload::Warm(noOarMeshes, 512, Store::Clock::now() + 5s, cancelled, nullptr, noOarIndex);
+			require(coldNoOar.behaviorFiles == 1 && !coldNoOar.animationFiles && coldNoOar.bytes == 33 &&
+				coldNoOar.scannedDirectories == 4 && coldNoOar.indexSaved,
+				"Listing-derived _1stperson discovery or missing-OAR guard scanned unexpected directories");
+			const auto warmNoOar = AnimationPreload::Warm(noOarMeshes, 512, Store::Clock::now() + 5s, cancelled, nullptr, noOarIndex);
+			require(warmNoOar.behaviorFiles == 1 && warmNoOar.bytes == 33 &&
+				warmNoOar.scannedDirectories == 0 && warmNoOar.indexedDirectories == 4,
+				"Warm no-OAR _1stperson reload did not reuse all indexed directories");
+			std::filesystem::remove(noOarIndex);
+			std::filesystem::remove_all(noOarMeshes);
+		}
 		{
 			const auto existingGraphDir = directory / "existing-topology";
 			Store existingStore(existingGraphDir);
@@ -1248,6 +1272,26 @@ int main()
 			"After rejecting offline topology, FindPrepared did not revert to the ID-only preparation");
 		for (const auto& file : std::filesystem::directory_iterator(prefDir)) std::filesystem::remove(file.path());
 		std::filesystem::remove(prefDir);
+
+		const auto crossDir = directory / "cross-cache-different-shape";
+		Store crossStore(crossDir);
+		require(crossStore.Write(prefKey, *bakedPlan) == WriteResult::saved,
+			"Could not seed plan-only baseline for cross-cache shape test");
+		const auto crossWarm = crossStore.Preload(4, Store::Clock::now() + 5s, active, nullptr);
+		require(crossWarm.prepared == 1 && !crossWarm.baked,
+			"Expected ID-only preparation in cross-cache shape test");
+		require(crossStore.AdmitOffline(prefKey, bakedShape, GraphSlimming::Payload{bakedPayload}),
+			"Could not admit offline topology for cross-cache shape test");
+		const auto crossPreferred = crossStore.FindPrepared(prefKey.graph);
+		require(crossPreferred && crossPreferred->offline && crossPreferred->payload,
+			"Expected offline topology preference before differentShape mismatch");
+		crossStore.ResolvePreparedMismatch(prefKey.graph, *crossPreferred, PreparedMismatch::differentShape);
+		require(!crossStore.FindPrepared(prefKey.graph),
+			"After offline differentShape mismatch, FindPrepared leaked speculative ID-only preparedGraphs fallback");
+		require(crossStore.Read(prefKey).entry != nullptr && crossStore.FindOffline(prefKey) != nullptr,
+			"Cross-cache requiresExactLookup broke exact Read or FindOffline lookup");
+		for (const auto& file : std::filesystem::directory_iterator(crossDir)) std::filesystem::remove(file.path());
+		std::filesystem::remove(crossDir);
 	}
 	{
 		std::atomic_bool active{false};
@@ -1276,9 +1320,58 @@ int main()
 			missingRead.Save(true, Store::Clock::now() + 5s, active);
 			require(missingRead.saved, "ERROR_PATH_NOT_FOUND falsely marked scan incomplete and blocked pruning");
 		}
+		{
+			AnimationPreload::DirectoryIndex seedNonPlain(directory, pruneIndex);
+			unsigned remaining = 8;
+			require(seedNonPlain.Read(existingDir, Store::Clock::now() + 5s, active, remaining) != nullptr,
+				"Could not re-seed directory index for non-plain path test");
+			seedNonPlain.Save(false, Store::Clock::now() + 5s, active);
+			AnimationPreload::DirectoryIndex nonPlainRead(directory, pruneIndex);
+			bool full{true};
+			require(!nonPlainRead.Read(existingDir / "a.hkx", Store::Clock::now() + 5s, active, remaining, &full) && !full,
+				"Reading a non-directory file unexpectedly returned directory entries");
+			nonPlainRead.Save(true, Store::Clock::now() + 5s, active);
+			require(nonPlainRead.saved, "A non-directory or reparse path falsely marked scan incomplete and blocked pruning");
+		}
 		std::filesystem::remove(pruneIndex);
 		std::filesystem::remove(existingDir / "a.hkx");
 		std::filesystem::remove(existingDir);
+	}
+	{
+		// Verify InstanceTopology::Cache holds > 16 entries (64-slot cache) without premature thrashing.
+		InstanceTopology::Cache<int, int, 64> wideCache(64u << 20);
+		for (int i = 0; i < 48; ++i) {
+			require(wideCache.Remember(i, std::make_shared<const int>(i), 1024),
+				"64-slot instance cache failed to admit 48 actors");
+		}
+		for (int i = 0; i < 48; ++i) {
+			const auto found = wideCache.Find(i);
+			require(found && *found == i, "64-slot instance cache evicted actors prematurely below budget");
+		}
+	}
+	{
+		// Verify mixed raw <-> packed-16 SameLinks fast comparison including null edges (0xFFFF).
+		InstanceTopology::Trace raw(true);
+		auto r = raw.RecordChildren(4);
+		r[0] = 1;
+		r[1] = GraphPlan::noNode;
+		r[2] = 2;
+		r[3] = 3;
+		raw.RecordEmptyNodes(3);
+		InstanceTopology::Trace packed = raw;
+		require(packed.PackOrdinals() && raw.SameLinks(packed) && packed.SameLinks(raw),
+			"Mixed raw/packed-16 comparison diverged with null sentinels");
+		auto altered = raw;
+		(void)altered;
+		InstanceTopology::Trace edited(true);
+		auto er = edited.RecordChildren(4);
+		er[0] = 1;
+		er[1] = 2;
+		er[2] = 2;
+		er[3] = 3;
+		edited.RecordEmptyNodes(3);
+		require(!edited.SameLinks(packed) && !packed.SameLinks(edited),
+			"Mixed raw/packed-16 comparison conflated null sentinel with ordinal 2");
 	}
 	for (const auto& file : std::filesystem::directory_iterator(directory)) std::filesystem::remove(file.path());
 	require(std::filesystem::remove(directory), "Cache test directory could not be cleaned up");

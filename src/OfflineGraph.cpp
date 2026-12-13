@@ -153,12 +153,15 @@ namespace
 	}
 
 	enum class Kind : std::uint8_t { unknown, container, graph, stateMachine, state, transitionArray,
-		clip, selector, modifierGenerator };
+		blendingTransitionEffect, generatorTransitionEffect, clip, leaf, selector, modifierGenerator,
+		modifierList, blender, blenderChild, modifierWrapper, modifyOnceModifier, stateTagging, boneSwitch,
+		boneSwitchChild, cyclicBlend, offsetAnim, syncClip };
 
 	Kind Identify(std::string_view name, std::uint32_t signature)
 	{
 		// HKX2's Skyrim SE reflection data and the installed version-8 class table
-		// identify these layouts independently of the C++ runtime objects.
+		// identify these layouts independently of the C++ runtime objects, and all
+		// member offsets + child rules are verified across SE 1.5.97 / AE 1.6.1170 / AE 1.7.104.
 		struct Class { std::string_view name; std::uint32_t signature; Kind kind; };
 		constexpr Class supported[]{
 			{"hkRootLevelContainer", 0x2772c11e, Kind::container},
@@ -166,9 +169,79 @@ namespace
 			{"hkbStateMachine", 0x816c1dcb, Kind::stateMachine},
 			{"hkbStateMachineStateInfo", 0x0ed7f9d0, Kind::state},
 			{"hkbStateMachineTransitionInfoArray", 0xe397b11e, Kind::transitionArray},
+			{"hkbBlendingTransitionEffect", 0xfd8584fe, Kind::blendingTransitionEffect},
+			{"hkbGeneratorTransitionEffect", 0x5f771b12, Kind::generatorTransitionEffect},
 			{"hkbClipGenerator", 0x333b85b9, Kind::clip},
+			{"hkbReferencePoseGenerator", 0x26a5675a, Kind::leaf},
+			{"BGSGamebryoSequenceGenerator", 0xc8df2d77, Kind::leaf},
 			{"hkbManualSelectorGenerator", 0xd932fab8, Kind::selector},
-			{"hkbModifierGenerator", 0x1f81fae6, Kind::modifierGenerator}
+			{"hkbModifierGenerator", 0x1f81fae6, Kind::modifierGenerator},
+			{"hkbModifierList", 0xa4180ca1, Kind::modifierList},
+			{"hkbBlenderGenerator", 0x22df7147, Kind::blender},
+			{"hkbPoseMatchingGenerator", 0x29e271b4, Kind::blender},
+			{"hkbBlenderGeneratorChild", 0xe2b384b0, Kind::blenderChild},
+			{"hkbModifierWrapper", 0x3697e044, Kind::modifierWrapper},
+			{"hkbDelayedModifier", 0x8e101a7a, Kind::modifierWrapper},
+			{"hkbEventDrivenModifier", 0x7ed3f44e, Kind::modifierWrapper},
+			{"BSModifyOnceModifier", 0x1e20a97a, Kind::modifyOnceModifier},
+			{"BSiStateTaggingGenerator", 0xf0826fc1, Kind::stateTagging},
+			{"BSBoneSwitchGenerator", 0xf33d3eea, Kind::boneSwitch},
+			{"BSBoneSwitchGeneratorBoneData", 0xc1215be6, Kind::boneSwitchChild},
+			{"BSCyclicBlendTransitionGenerator", 0x5119eb06, Kind::cyclicBlend},
+			{"BSOffsetAnimationGenerator", 0xb8571122, Kind::offsetAnim},
+			{"BSSynchronizedClipGenerator", 0xd83bea64, Kind::syncClip},
+			{"BSRagdollContactListenerModifier", 0x8003d8ce, Kind::leaf},
+			{"hkbEvaluateExpressionModifier", 0xf900f6be, Kind::leaf},
+			{"BSTweenerModifier", 0x0d2d9a04, Kind::leaf},
+			{"BSIsActiveModifier", 0xb0fde45a, Kind::leaf},
+			{"BSLookAtModifier", 0xd756fc25, Kind::leaf},
+			{"BSLimbIKModifier", 0x8ea971e5, Kind::leaf},
+			{"BSTimerModifier", 0x531f3292, Kind::leaf},
+			{"BSEventEveryNEventsModifier", 0x6030970c, Kind::leaf},
+			{"BSEventOnFalseToTrueModifier", 0x81d0777a, Kind::leaf},
+			{"BSEventOnDeactivateModifier", 0x1062d993, Kind::leaf},
+			{"BSIStateManagerModifier", 0x6cb24f2e, Kind::leaf},
+			{"BSInterpValueModifier", 0x29adc802, Kind::leaf},
+			{"BSPassByTargetTriggerModifier", 0x703d7b66, Kind::leaf},
+			{"BSComputeAddBoneAnimModifier", 0xa67f8c46, Kind::leaf},
+			{"BSDecomposeVectorModifier", 0x31f6b8b6, Kind::leaf},
+			{"BSDirectAtModifier", 0x19a005c0, Kind::leaf},
+			{"BSDistTriggerModifier", 0xb34d2bbd, Kind::leaf},
+			{"BSGetTimeStepModifier", 0xbda33bfe, Kind::leaf},
+			{"BSSpeedSamplerModifier", 0xd297fda9, Kind::leaf},
+			{"hkbAttachmentModifier", 0xcc0aab32, Kind::leaf},
+			{"hkbAttributeModifier", 0x1245d97d, Kind::leaf},
+			{"hkbCharacterControllerModifier", 0xf675d6fb, Kind::leaf},
+			{"hkbCombineTransformsModifier", 0xfd1f0b79, Kind::leaf},
+			{"hkbComputeDirectionModifier", 0xdf358bd3, Kind::leaf},
+			{"hkbComputeRotationFromAxisAngleModifier", 0x9b3f6936, Kind::leaf},
+			{"hkbComputeRotationToTargetModifier", 0x47665f1c, Kind::leaf},
+			{"hkbDampingModifier", 0x9a040f03, Kind::leaf},
+			{"hkbDetectCloseToGroundModifier", 0x981687b2, Kind::leaf},
+			{"hkbEvaluateHandleModifier", 0x79757102, Kind::leaf},
+			{"hkbEventsFromRangeModifier", 0xbc561b6e, Kind::leaf},
+			{"hkbExtractRagdollPoseModifier", 0x804dcbab, Kind::leaf},
+			{"hkbFootIkControlsModifier", 0xe5b6f544, Kind::leaf},
+			{"hkbFootIkModifier", 0xed8966c0, Kind::leaf},
+			{"hkbGetHandleOnBoneModifier", 0x50c34a17, Kind::leaf},
+			{"hkbGetUpModifier", 0x61cb7ac0, Kind::leaf},
+			{"hkbGetWorldFromModelModifier", 0x873fc6f7, Kind::leaf},
+			{"hkbHandIkControlsModifier", 0x9f0488bb, Kind::leaf},
+			{"hkbHandIkModifier", 0xef8bc2f7, Kind::leaf},
+			{"hkbKeyframeBonesModifier", 0x95f66629, Kind::leaf},
+			{"hkbLookAtModifier", 0x3d28e066, Kind::leaf},
+			{"hkbMirrorModifier", 0xa9a271ea, Kind::leaf},
+			{"hkbMoveCharacterModifier", 0x8f7492a0, Kind::leaf},
+			{"hkbPoweredRagdollControlsModifier", 0x7cb54065, Kind::leaf},
+			{"hkbProxyModifier", 0x8a41554f, Kind::leaf},
+			{"hkbRigidBodyRagdollControlsModifier", 0xaa87d1eb, Kind::leaf},
+			{"hkbRotateCharacterModifier", 0x877ebc0b, Kind::leaf},
+			{"hkbSenseHandleModifier", 0x2a064d99, Kind::leaf},
+			{"hkbSequence", 0x43182ca3, Kind::leaf},
+			{"hkbSetWorldFromModelModifier", 0xafcfa211, Kind::leaf},
+			{"hkbTimerModifier", 0x338b4879, Kind::leaf},
+			{"hkbTransformVectorModifier", 0xf93e0e24, Kind::leaf},
+			{"hkbTwistModifier", 0xb6b76b32, Kind::leaf}
 		};
 		for (const auto& item : supported) if (item.signature == signature && item.name == name) return item.kind;
 		return Kind::unknown;
@@ -267,6 +340,8 @@ namespace
 			edges.clear();
 			switch (type) {
 			case Kind::clip:
+			case Kind::leaf:
+			case Kind::blendingTransitionEffect:
 				return;
 			case Kind::selector: {
 				const auto list = Members(node + 0x48, 8);
@@ -277,10 +352,74 @@ namespace
 				}
 				return;
 			}
-			case Kind::modifierGenerator:
-				if (Pointer(node + 0x48) != noNode) break;
+			case Kind::modifierGenerator: {
+				edges.push_back(Pointer(node + 0x50));
+				if (const auto modifier = Pointer(node + 0x48); modifier != noNode) {
+					edges.push_back(modifier);
+				}
+				return;
+			}
+			case Kind::modifierList: {
+				const auto mods = Members(node + 0x50, 8);
+				Charge(mods.count);
+				for (std::uint32_t i = 0; i < mods.count; ++i) {
+					if ((i & 1023u) == 0) CheckStop();
+					edges.push_back(Pointer(mods.offset + i * 8));
+				}
+				return;
+			}
+			case Kind::blender: {
+				const auto children = Members(node + 0x60, 8);
+				Charge(children.count);
+				for (std::uint32_t i = 0; i < children.count; ++i) {
+					if ((i & 1023u) == 0) CheckStop();
+					const auto child = Pointer(children.offset + i * 8);
+					if (Type(child) != Kind::blenderChild) throw Status::unsupported;
+					edges.push_back(Pointer(child + 0x30));
+				}
+				return;
+			}
+			case Kind::modifierWrapper:
 				edges.push_back(Pointer(node + 0x50));
 				return;
+			case Kind::modifyOnceModifier:
+				if (Value<std::uint8_t>(data, node + 0x42) == 2) throw Status::unsupported;
+				if (const auto onActivate = Pointer(node + 0x50); onActivate != noNode) edges.push_back(onActivate);
+				if (const auto onDeactivate = Pointer(node + 0x60); onDeactivate != noNode) edges.push_back(onDeactivate);
+				return;
+			case Kind::stateTagging:
+				if (const auto gen = Pointer(node + 0x50); gen != noNode) edges.push_back(gen);
+				return;
+			case Kind::generatorTransitionEffect:
+			case Kind::syncClip:
+				if (type == Kind::syncClip && Value<std::uint8_t>(data, node + 0x42) == 2) {
+					throw Status::unsupported;
+				}
+				edges.push_back(Pointer(node + 0x50));
+				return;
+			case Kind::offsetAnim:
+				if (Value<std::uint8_t>(data, node + 0x42) == 2) throw Status::unsupported;
+				edges.push_back(Pointer(node + 0x50));
+				edges.push_back(Pointer(node + 0x60));
+				return;
+			case Kind::cyclicBlend:
+				if (Pointer(node + 0x90) != noNode || Value<std::int8_t>(data, node + 0xa8) == 2) {
+					throw Status::unsupported;
+				}
+				if (const auto gen = Pointer(node + 0x50); gen != noNode) edges.push_back(gen);
+				return;
+			case Kind::boneSwitch: {
+				if (const auto gen = Pointer(node + 0x50); gen != noNode) edges.push_back(gen);
+				const auto children = Members(node + 0x58, 8);
+				Charge(children.count);
+				for (std::uint32_t i = 0; i < children.count; ++i) {
+					if ((i & 1023u) == 0) CheckStop();
+					const auto child = Pointer(children.offset + i * 8);
+					if (Type(child) != Kind::boneSwitchChild) throw Status::unsupported;
+					edges.push_back(Pointer(child + 0x30));
+				}
+				return;
+			}
 			case Kind::stateMachine: {
 				const auto states = Members(node + 0x90, 8);
 				Charge(states.count);
@@ -289,9 +428,12 @@ namespace
 					const auto state = Pointer(states.offset + i * 8);
 					if (Type(state) != Kind::state) throw Status::unsupported;
 					edges.push_back(Pointer(state + 0x58));
-					CheckTransitions(Pointer(state + 0x50));
 				}
-				CheckTransitions(Pointer(node + 0xa0));
+				for (std::uint32_t i = 0; i < states.count; ++i) {
+					if ((i & 255u) == 0) CheckStop();
+					CollectTransitions(Pointer(Pointer(states.offset + i * 8) + 0x50), edges);
+				}
+				CollectTransitions(Pointer(node + 0xa0), edges);
 				return;
 			}
 			default:
@@ -365,7 +507,7 @@ namespace
 			remainingRows -= rows;
 		}
 
-		void CheckTransitions(std::uint32_t target)
+		void CollectTransitions(std::uint32_t target, std::vector<std::uint32_t>& edges)
 		{
 			if (target == noNode) return;
 			if (Type(target) != Kind::transitionArray) throw Status::unsupported;
@@ -374,8 +516,13 @@ namespace
 			for (std::uint32_t i = 0; i < transitions.count; ++i) {
 				if ((i & 1023u) == 0) CheckStop();
 				const auto effect = Pointer(transitions.offset + i * 0x48 + 0x20);
-				// Effects may acquire linked generators at runtime.
-				if (effect != noNode) throw Status::unsupported;
+				if (effect == noNode) continue;
+				const auto effectKind = Type(effect);
+				// Native hkbStateMachine::getChildren(0) emits transition effects whose getChildren(0)
+				// behavior is statically known (empty for blending, +0x50 for generator transitions).
+				if (effectKind != Kind::blendingTransitionEffect &&
+					effectKind != Kind::generatorTransitionEffect) throw Status::unsupported;
+				edges.push_back(effect);
 			}
 		}
 

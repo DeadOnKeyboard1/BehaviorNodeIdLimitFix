@@ -208,6 +208,14 @@ int main()
 		}
 		const auto repaired = prepare();
 		Require(repaired.built == 1 && repaired.admitted == 1 && !repaired.reused, "A damaged candidate was not rebuilt");
+		{
+			std::fstream legacyVersion(cacheFile, std::ios::in | std::ios::out | std::ios::binary);
+			constexpr std::uint32_t oldFormat = 0x3142474fu;
+			legacyVersion.write(reinterpret_cast<const char*>(&oldFormat), sizeof(oldFormat));
+		}
+		const auto upgraded = prepare();
+		Require(upgraded.built == 1 && upgraded.admitted == 1 && !upgraded.reused,
+			"An obsolete offline cache version was not rebuilt automatically");
 		const auto originalTime = fs::last_write_time(source);
 		Put(file, firstClipClass, unknownClass);
 		Require(OfflineGraph::Analyze(file, stop).status == Status::unsupported, "An external reference was assigned local children");
@@ -302,6 +310,316 @@ int main()
 					"8-byte padding scanner missed non-0xFF corruption at byte offset");
 				cleanPadded[dataStart + endOff - extraPad + i] = static_cast<char>(0xFF);
 			}
+		}
+		{
+			// Construct a packfile exercising hkbBlenderGenerator, hkbBlenderGeneratorChild,
+			// hkbPoseMatchingGenerator, hkbModifierGenerator (with non-null modifier), hkbModifierList,
+			// hkbDelayedModifier, BSiStateTaggingGenerator, hkbStateMachineTransitionInfoArray,
+			// hkbBlendingTransitionEffect, and verified zero-child leaf modifiers.
+			constexpr std::uint32_t leaves = 32768;
+			std::vector<char> names, data(0x2000 + leaves * 128), local, global, objects;
+			const auto addClass = [&](const char* name, std::uint32_t signature) {
+				Push(names, signature);
+				names.push_back(9);
+				const auto nameAt = static_cast<std::uint32_t>(names.size());
+				names.insert(names.end(), name, name + std::strlen(name) + 1);
+				return nameAt;
+			};
+			const auto containerClass = addClass("hkRootLevelContainer", 0x2772c11e);
+			const auto graphClass = addClass("hkbBehaviorGraph", 0xb1218f86);
+			const auto machineClass = addClass("hkbStateMachine", 0x816c1dcb);
+			const auto stateClass = addClass("hkbStateMachineStateInfo", 0x0ed7f9d0);
+			const auto transArrClass = addClass("hkbStateMachineTransitionInfoArray", 0xe397b11e);
+			const auto blendClass = addClass("hkbBlendingTransitionEffect", 0xfd8584fe);
+			const auto genTransClass = addClass("hkbGeneratorTransitionEffect", 0x5f771b12);
+			const auto selectorClass = addClass("hkbManualSelectorGenerator", 0xd932fab8);
+			const auto blenderClass = addClass("hkbBlenderGenerator", 0x22df7147);
+			const auto blenderChildClass = addClass("hkbBlenderGeneratorChild", 0xe2b384b0);
+			const auto poseMatchClass = addClass("hkbPoseMatchingGenerator", 0x29e271b4);
+			const auto modGenClass = addClass("hkbModifierGenerator", 0x1f81fae6);
+			const auto modListClass = addClass("hkbModifierList", 0xa4180ca1);
+			const auto delayedModClass = addClass("hkbDelayedModifier", 0x8e101a7a);
+			const auto modifyOnceClass = addClass("BSModifyOnceModifier", 0x1e20a97a);
+			const auto stateTagClass = addClass("BSiStateTaggingGenerator", 0xf0826fc1);
+			const auto boneSwitchClass = addClass("BSBoneSwitchGenerator", 0xf33d3eea);
+			const auto boneSwitchChildClass = addClass("BSBoneSwitchGeneratorBoneData", 0xc1215be6);
+			const auto cyclicBlendClass = addClass("BSCyclicBlendTransitionGenerator", 0x5119eb06);
+			const auto offsetAnimClass = addClass("BSOffsetAnimationGenerator", 0xb8571122);
+			const auto syncClipClass = addClass("BSSynchronizedClipGenerator", 0xd83bea64);
+			const auto gamebryoSeqClass = addClass("BGSGamebryoSequenceGenerator", 0xc8df2d77);
+			const auto ragdollContactClass = addClass("BSRagdollContactListenerModifier", 0x8003d8ce);
+			const auto clipClass = addClass("hkbClipGenerator", 0x333b85b9);
+			const auto isActiveClass = addClass("BSIsActiveModifier", 0xb0fde45a);
+			const auto tweenerClass = addClass("BSTweenerModifier", 0x0d2d9a04);
+			const auto sequenceClass = addClass("hkbSequence", 0x43182ca3);
+
+			const auto mark = [&](std::uint32_t offset, std::uint32_t type) {
+				Push(objects, offset);
+				Push(objects, 0u);
+				Push(objects, type);
+			};
+			const auto gptr = [&](std::uint32_t at, std::uint32_t to) {
+				Push(global, at);
+				Push(global, 2u);
+				Push(global, to);
+			};
+			const auto lptr = [&](std::uint32_t at, std::uint32_t to) {
+				Push(local, at);
+				Push(local, to);
+			};
+
+			// Offsets in __data__
+			constexpr std::uint32_t variantsOff = 0x10;
+			constexpr std::uint32_t graphOff = 0x40;
+			constexpr std::uint32_t nameOff = 0x140;
+			constexpr std::uint32_t smOff = 0x180;
+			constexpr std::uint32_t smStatesArr = 0x260;
+			constexpr std::uint32_t state0Off = 0x270;
+			constexpr std::uint32_t blenderOff = 0x300;
+			constexpr std::uint32_t blenderChildrenArr = 0x3C0;
+			constexpr std::uint32_t bc0Off = 0x3E0;
+			constexpr std::uint32_t bc1Off = 0x430;
+			constexpr std::uint32_t poseOff = 0x480;
+			constexpr std::uint32_t poseChildrenArr = 0x550;
+			constexpr std::uint32_t bc2Off = 0x560;
+			constexpr std::uint32_t modGenOff = 0x5B0;
+			constexpr std::uint32_t modListOff = 0x620;
+			constexpr std::uint32_t modListArr = 0x6A0;
+			constexpr std::uint32_t delayedOff = 0x6C0;
+			constexpr std::uint32_t stateTagOff = 0x740;
+			constexpr std::uint32_t selOff = 0x7C0;
+			constexpr std::uint32_t tweenerOff = 0x840;
+			constexpr std::uint32_t state1Off = 0x8A0;
+			constexpr std::uint32_t subSmOff = 0x920;
+			constexpr std::uint32_t subSmStatesArr = 0x9E0;
+			constexpr std::uint32_t subState0Off = 0xA00;
+			constexpr std::uint32_t transArr0Off = 0xA80;
+			constexpr std::uint32_t transItems0Arr = 0xAB0;
+			constexpr std::uint32_t wildcardArrOff = 0xB40;
+			constexpr std::uint32_t wildcardItemsArr = 0xB70;
+			constexpr std::uint32_t blend0Off = 0xC00;
+			constexpr std::uint32_t blend1Off = 0xC40;
+			constexpr std::uint32_t subLeafOff = 0xC80;
+			constexpr std::uint32_t genTransOff = 0xCC0;
+			constexpr std::uint32_t gamebryoSeqOff = 0xD50;
+			constexpr std::uint32_t boneSwitchOff = 0xDC0;
+			constexpr std::uint32_t bsChildrenArr = 0xE30;
+			constexpr std::uint32_t bsChild0Off = 0xE40;
+			constexpr std::uint32_t cyclicBlendOff = 0xE80;
+			constexpr std::uint32_t offsetAnimOff = 0xF30;
+			constexpr std::uint32_t syncClipOff = 0xFE0;
+			constexpr std::uint32_t syncTargetClipOff = 0x1110;
+			constexpr std::uint32_t ragdollModOff = 0x1150;
+			constexpr std::uint32_t modifyOnceOff = 0x1200;
+			constexpr std::uint32_t modifyOnceLeafOff = 0x1280;
+			constexpr std::uint32_t sequenceOff = 0x1300;
+			constexpr std::uint32_t leafArr = 0x1500;
+			const auto leafBase = (leafArr + leaves * 8 + 15u) & ~7u;
+
+			mark(0, containerClass);
+			lptr(0, variantsOff);
+			Put(data, 8, 1u);
+			gptr(variantsOff + 16, graphOff);
+
+			mark(graphOff, graphClass);
+			lptr(graphOff + 0x38, nameOff);
+			constexpr char extName[] = "ExtendedContainers.hkb";
+			std::memcpy(data.data() + nameOff, extName, sizeof(extName));
+			gptr(graphOff + 0x80, smOff);
+
+			// Root SM -> 2 states [state0 -> blenderOff (+trans blend0Off), state1 -> subSmOff], wildcard -> blend1Off
+			mark(smOff, machineClass);
+			Put(data, smOff + 0x98, 2u);
+			lptr(smOff + 0x90, smStatesArr);
+			gptr(smOff + 0xa0, wildcardArrOff);
+			mark(state0Off, stateClass);
+			gptr(smStatesArr, state0Off);
+			gptr(state0Off + 0x50, transArr0Off);
+			gptr(state0Off + 0x58, blenderOff);
+			mark(state1Off, stateClass);
+			gptr(smStatesArr + 8, state1Off);
+			gptr(state1Off + 0x58, subSmOff);
+
+			// Sub-SM -> 1 state -> subLeafOff
+			mark(subSmOff, machineClass);
+			Put(data, subSmOff + 0x98, 1u);
+			lptr(subSmOff + 0x90, subSmStatesArr);
+			mark(subState0Off, stateClass);
+			gptr(subSmStatesArr, subState0Off);
+			gptr(subState0Off + 0x58, subLeafOff);
+			mark(subLeafOff, tweenerClass);
+
+			// State0 transition info array (null effect, then blend0Off) & wildcard transitions (blend1Off, genTransOff -> gamebryoSeqOff)
+			mark(transArr0Off, transArrClass);
+			lptr(transArr0Off + 0x10, transItems0Arr);
+			Put(data, transArr0Off + 0x18, 2u);
+			mark(blend0Off, blendClass);
+			gptr(transItems0Arr + 0x48 + 0x20, blend0Off);
+			mark(wildcardArrOff, transArrClass);
+			lptr(wildcardArrOff + 0x10, wildcardItemsArr);
+			Put(data, wildcardArrOff + 0x18, 2u);
+			mark(blend1Off, blendClass);
+			gptr(wildcardItemsArr + 0x20, blend1Off);
+			mark(genTransOff, genTransClass);
+			gptr(wildcardItemsArr + 0x48 + 0x20, genTransOff);
+			gptr(genTransOff + 0x50, gamebryoSeqOff);
+			mark(gamebryoSeqOff, gamebryoSeqClass);
+
+			// Blender -> [bc0 -> poseMatch, bc1 -> modGen]
+			mark(blenderOff, blenderClass);
+			Put(data, blenderOff + 0x68, 2u);
+			lptr(blenderOff + 0x60, blenderChildrenArr);
+			mark(bc0Off, blenderChildClass);
+			mark(bc1Off, blenderChildClass);
+			gptr(blenderChildrenArr, bc0Off);
+			gptr(blenderChildrenArr + 8, bc1Off);
+			gptr(bc0Off + 0x30, poseOff);
+			gptr(bc1Off + 0x30, modGenOff);
+
+			// PoseMatching -> [bc2 -> stateTag]
+			mark(poseOff, poseMatchClass);
+			Put(data, poseOff + 0x68, 1u);
+			lptr(poseOff + 0x60, poseChildrenArr);
+			mark(bc2Off, blenderChildClass);
+			gptr(poseChildrenArr, bc2Off);
+			gptr(bc2Off + 0x30, stateTagOff);
+
+			// StateTagging -> BoneSwitch -> [default: cyclicBlend -> syncClip -> clip, child0: offsetAnim -> (ragdollMod, null)]
+			mark(stateTagOff, stateTagClass);
+			gptr(stateTagOff + 0x50, boneSwitchOff);
+			mark(boneSwitchOff, boneSwitchClass);
+			gptr(boneSwitchOff + 0x50, cyclicBlendOff);
+			lptr(boneSwitchOff + 0x58, bsChildrenArr);
+			Put(data, boneSwitchOff + 0x60, 1u);
+			mark(bsChild0Off, boneSwitchChildClass);
+			gptr(bsChildrenArr, bsChild0Off);
+			gptr(bsChild0Off + 0x30, offsetAnimOff);
+			mark(cyclicBlendOff, cyclicBlendClass);
+			gptr(cyclicBlendOff + 0x50, syncClipOff);
+			mark(syncClipOff, syncClipClass);
+			gptr(syncClipOff + 0x50, syncTargetClipOff);
+			mark(syncTargetClipOff, clipClass);
+			mark(offsetAnimOff, offsetAnimClass);
+			gptr(offsetAnimOff + 0x50, ragdollModOff);
+			mark(ragdollModOff, ragdollContactClass);
+
+			// ModifierGenerator -> generator(+0x50 = selector), modifier(+0x48 = modList)
+			mark(modGenOff, modGenClass);
+			gptr(modGenOff + 0x50, selOff);
+			gptr(modGenOff + 0x48, modListOff);
+
+			// ModifierList -> [delayedMod, modifyOnce(+0x50=null, +0x60=modifyOnceLeaf), tweener, sequence]
+			mark(modListOff, modListClass);
+			Put(data, modListOff + 0x58, 4u);
+			lptr(modListOff + 0x50, modListArr);
+			mark(delayedOff, delayedModClass);
+			gptr(modListArr, delayedOff);
+			mark(modifyOnceOff, modifyOnceClass);
+			gptr(modListArr + 8, modifyOnceOff);
+			gptr(modifyOnceOff + 0x60, modifyOnceLeafOff);
+			mark(modifyOnceLeafOff, tweenerClass);
+			gptr(modListArr + 16, tweenerOff);
+			mark(tweenerOff, tweenerClass);
+			gptr(modListArr + 24, sequenceOff);
+			mark(sequenceOff, sequenceClass);
+			// DelayedMod(+0x50 = null -> pushes 1 null edge)
+
+			// Selector -> 32768 mixed clip / BSIsActiveModifier leaves
+			mark(selOff, selectorClass);
+			Put(data, selOff + 0x50, leaves);
+			lptr(selOff + 0x48, leafArr);
+			if (leafBase + leaves * 0x40 > data.size()) data.resize(leafBase + leaves * 0x40);
+			for (std::uint32_t i = 0; i < leaves; ++i) {
+				const auto nodeOff = leafBase + i * 0x40;
+				mark(nodeOff, (i & 1u) ? isActiveClass : clipClass);
+				gptr(leafArr + i * 8, nodeOff);
+			}
+
+			std::vector<char> extFile(headerBytes);
+			Put(extFile, 0, 0x57e0e057u);
+			Put(extFile, 4, 0x10c0c010u);
+			Put(extFile, 12, 8u);
+			Put(extFile, 16, 0x01000108u);
+			Put(extFile, 20, 3u);
+			Put(extFile, 24, 2u);
+			Put(extFile, 36, containerClass);
+			constexpr char version[] = "hk_2010.2.0-r1";
+			std::memcpy(extFile.data() + 40, version, sizeof(version));
+			const auto sec = [&](std::size_t off, const char* tag, const auto& fields) {
+				std::memcpy(extFile.data() + off, tag, std::strlen(tag));
+				for (std::size_t i = 0; i < fields.size(); ++i) Put(extFile, off + 20 + i * 4, fields[i]);
+			};
+			const auto ns = static_cast<std::uint32_t>(names.size());
+			const auto start = static_cast<std::uint32_t>(headerBytes) + ns;
+			const auto loc = static_cast<std::uint32_t>(data.size());
+			const auto glob = loc + static_cast<std::uint32_t>(local.size());
+			const auto virt = glob + static_cast<std::uint32_t>(global.size());
+			const auto end = virt + static_cast<std::uint32_t>(objects.size());
+			sec(64, "__classnames__", std::array<std::uint32_t, 7>{headerBytes, ns, ns, ns, ns, ns, ns});
+			sec(112, "__types__", std::array{start, 0u, 0u, 0u, 0u, 0u, 0u});
+			sec(160, "__data__", std::array{start, loc, glob, virt, end, end, end});
+			extFile.reserve(start + end);
+			for (const auto* seg : {&names, &data, &local, &global, &objects}) extFile.insert(extFile.end(), seg->begin(), seg->end());
+
+			const auto extRes = OfflineGraph::Analyze(extFile, stop);
+			// Reachable nodes: sm(1) + blender(1) + subSm(1) + blend0/blend1/genTrans(3) + poseMatch(1) + modGen(1) +
+			// subLeaf(1) + gamebryoSeq(1) + stateTag(1) + sel(1) + modList(1) + boneSwitch(1) + delayed(1) + modifyOnce(1) +
+			// tweener(1) + sequence(1) + cyclicBlend(1) + offsetAnim(1) + syncClip(1) + ragdollMod(1) + modifyOnceLeaf(1) +
+			// syncClipTarget(1) + leaves(32768) = 32792
+			// Crucially, stateMachines == {0, 2} verifies all state->generator children precede transition effects.
+			Require(extRes.status == Status::planned && extRes.candidate &&
+				extRes.candidate->name == "ExtendedContainers.hkb" &&
+				extRes.candidate->shape.nodes == 24 + leaves &&
+				extRes.candidate->payload.plan->stateMachines == (std::vector<std::uint32_t>{0, 2}),
+				"Extended Havok container/modifier/blending-transition offline graph traversal failed");
+
+			const auto setObjectClass = [&](std::uint32_t targetObjOff, std::uint32_t newClass) {
+				for (std::size_t off = start + virt; off + 12 <= start + end; off += 12) {
+					std::uint32_t objOff{};
+					std::memcpy(&objOff, extFile.data() + off, 4);
+					if (objOff == targetObjOff) {
+						std::uint32_t oldClass{};
+						std::memcpy(&oldClass, extFile.data() + off + 8, 4);
+						Put(extFile, off + 8, newClass);
+						return oldClass;
+					}
+				}
+				Require(false, "Object offset missing from __data__ object table");
+				return 0u;
+			};
+
+			// Corrupt transition effect class & transition array class -> must reject as unsupported.
+			const auto origBlendClass = setObjectClass(blend0Off, tweenerClass);
+			Require(OfflineGraph::Analyze(extFile, stop).status == Status::unsupported,
+				"Offline parser accepted non-blending transition effect");
+			(void)setObjectClass(blend0Off, origBlendClass);
+
+			const auto origTransClass = setObjectClass(transArr0Off, clipClass);
+			Require(OfflineGraph::Analyze(extFile, stop).status == Status::unsupported,
+				"Offline parser accepted invalid transition info array class");
+			(void)setObjectClass(transArr0Off, origTransClass);
+
+			const auto origBoneChildClass = setObjectClass(bsChild0Off, clipClass);
+			Require(OfflineGraph::Analyze(extFile, stop).status == Status::unsupported,
+				"Offline parser accepted invalid BSBoneSwitchGeneratorBoneData class");
+			(void)setObjectClass(bsChild0Off, origBoneChildClass);
+
+			for (const std::size_t cloneOff :
+				{start + syncClipOff + 0x42, start + offsetAnimOff + 0x42, start + modifyOnceOff + 0x42, start + cyclicBlendOff + 0xa8}) {
+				extFile[cloneOff] = 2;
+				Require(OfflineGraph::Analyze(extFile, stop).status == Status::unsupported,
+					"Offline parser accepted runtime cloneState/crossBlend state in packfile");
+				extFile[cloneOff] = 0;
+			}
+			extFile[start + cyclicBlendOff + 0x90] = 1;
+			Require(OfflineGraph::Analyze(extFile, stop).status == Status::unsupported,
+				"Offline parser accepted non-null runtime transition blender in BSCyclicBlendTransitionGenerator");
+			extFile[start + cyclicBlendOff + 0x90] = 0;
+
+			// Corrupt blender child entry class to clipClass -> must reject as unsupported instead of reading invalid offset.
+			(void)setObjectClass(bc2Off, clipClass);
+			Require(OfflineGraph::Analyze(extFile, stop).status == Status::unsupported,
+				"Offline parser accepted non-hkbBlenderGeneratorChild in blender children array");
 		}
 		fs::remove(cacheFile);
 		fs::remove(cache);

@@ -141,6 +141,20 @@ namespace InstanceTopology
 			if (!Complete(nodeCount) || !other.Complete(nodeCount) || rows != other.rows) return false;
 			if (edgeWidth == other.edgeWidth) return IsPacked() ? packed == other.packed : edges == other.edges;
 			const auto count = rows.empty() ? 0 : rows.back().end;
+			if (!count) return true;
+			const auto sameRawAndPacked16 = [count](const std::vector<std::uint32_t>& raw, const Trace& p16) noexcept {
+				const auto* rawPtr = raw.data();
+				const auto* p16Ptr = p16.packed.data();
+				for (std::uint32_t index = 0; index < count; ++index) {
+					std::uint16_t low;
+					std::memcpy(&low, p16Ptr + index * 2, sizeof(low));
+					const std::uint32_t decoded = low == 0xFFFFu ? GraphPlan::noNode : low;
+					if (rawPtr[index] != decoded) return false;
+				}
+				return true;
+			};
+			if (edgeWidth == 0 && other.edgeWidth == 2) return sameRawAndPacked16(edges, other);
+			if (edgeWidth == 2 && other.edgeWidth == 0) return sameRawAndPacked16(other.edges, *this);
 			return WithOrdinals([&](auto left) {
 				return other.WithOrdinals([&](auto right) {
 					for (std::uint32_t index = 0; index < count; ++index) {

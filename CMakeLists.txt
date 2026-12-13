@@ -17,7 +17,7 @@ set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "Embedded" CACHE STRING "" FORCE)
 
 project(
     BehaviorNodeIdLimitFix
-    VERSION 2.5.5
+    VERSION 2.6.0
     LANGUAGES CXX
 )
 

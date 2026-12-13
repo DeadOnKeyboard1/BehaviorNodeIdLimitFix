@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.6.0
+
+- Expand statically verified native vtable fast-paths across Skyrim `1.5.97.0`, `1.6.1170.0`, and `1.7.104.0` with 11 extra leaf classes (`BSLookAtModifier`, `BSLimbIKModifier`, `BSIStateManagerModifier`, `BSTimerModifier`, `BSEventEveryNEventsModifier`, `BSEventOnFalseToTrueModifier`, `BSInterpValueModifier`, `BSPassByTargetTriggerModifier`, `hkbReferencePoseGenerator`, `BGSGamebryoSequenceGenerator`, `BSRagdollContactListenerModifier`), direct single-child wrapper reads (`hkbModifierWrapper`, `hkbDelayedModifier`, `hkbEventDrivenModifier`, `BSiStateTaggingGenerator`), direct pointer-array reads (`hkbManualSelectorGenerator`, `hkbModifierList`), and direct flag-checked `hkbBlendingTransitionEffect` child skips.
+- Expand offline HKX packfile analysis (`Cache/Offline`) to cover `hkbModifierGenerator` modifiers, `hkbModifierList`, `hkbBlenderGenerator`, `hkbPoseMatchingGenerator`, `hkbModifierWrapper`, `hkbDelayedModifier`, `hkbEventDrivenModifier`, `BSModifyOnceModifier`, `BSiStateTaggingGenerator`, `BSBoneSwitchGenerator`, `BSCyclicBlendTransitionGenerator`, `BSOffsetAnimationGenerator`, `BSSynchronizedClipGenerator`, state-machine `hkbBlendingTransitionEffect` / `hkbGeneratorTransitionEffect` transitions, and 52 verified leaf/modifier classes (`hkbSequence`, etc.); bump the `.off` cache header magic (`0x3242474fu`) so upgrades rebuild previously unsupported entries.
+- Fix `GraphCacheStore::ResolvePreparedMismatch` cross-cache `differentShape` propagation between offline and standard prepared lookups, fix `Hooks` `replay == false` topology mismatch detection, pack legacy `.topo` edges cleanly, fast-path raw-vs-16-bit edge comparison, and share `AccessibleSpan` / `VerifyCachedNode` validation helpers.
+- Improve HKX preloading and UI polish: reuse directory listings and source buffers, add `FILE_FLAG_SEQUENTIAL_SCAN`, skip missing `actors` / OAR lookups cleanly, fix `HkxDirectoryIndex` `notPlain` handling so non-directory/reparse entries do not block stale index pruning, add transparent `DirectoryIndex` lookups, and add double-buffered startup progress painting with `WM_DESTROY` timer cleanup and `IsDialogMessageW` keyboard navigation.
+- Extend `BehaviorGraphPlan` and `BehaviorOfflineGraph` unit tests for newly supported HKX node types, `.off` cache format upgrade handling, cross-cache shape mismatch propagation, missing-OAR `_1stperson` preloading, and `notPlain` directory pruning.
+
 ## 2.5.5
 
 - Update build baseline to CommonLibSSE-NG v19.0.0 (`SE` + `AE` Flatrim, `commonlib-shared` pinned at `def5f6c93db28d20307d8e55a62118fc1c4f0b6c`) and integrate portable `SKSEBuildStandard` (`Build.bat`, `skse-build.json`, `build-hooks/prebuild.ps1`) with deterministic privacy build flags.

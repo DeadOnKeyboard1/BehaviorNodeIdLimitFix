@@ -419,8 +419,8 @@ namespace GraphCache
 				unsigned scanned{};
 				do {
 					if (stopped()) return {.interrupted = true};
-					const auto size = (std::uint64_t{data.nFileSizeHigh} << 32) | data.nFileSizeLow;
 					if (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+					const auto size = (std::uint64_t{data.nFileSizeHigh} << 32) | data.nFileSizeLow;
 					const std::wstring_view name(data.cFileName);
 					const bool bundle = name.ends_with(L".graph");
 					const auto minSize = bundle ? minGraphFileBytes : GraphPlan::headerSize;
@@ -510,6 +510,7 @@ namespace GraphCache
 								legacy.replace_extension(".topo");
 								links = ReadTopologyFile(legacy, *entry);
 								if (links && !stopped()) {
+									if (!links->IsPacked()) (void)links->PackOrdinals();
 									try {
 										std::unique_lock lock(topologyFileMutexes[KeyHash{}(candidate.key) % topologyFileMutexes.size()],
 											std::try_to_lock);
@@ -541,18 +542,19 @@ namespace GraphCache
 					}
 					// An on-demand lookup may have published this plan before
 					// preloading reached it. Add only matching, committed data.
-					if (prepared && record != loaded.end() && !record->second.prepared && !record->second.writing &&
-						!record->second.retryAfter && SamePlan(*entry, *record->second.entry)) {
-						auto& variants = preparedGraphs[candidate.key.graph].shapes;
-						if (std::ranges::find(variants, candidate.key.shape) == variants.end()) variants.push_back(candidate.key.shape);
-						record->second.prepared = prepared;
+					if (record != loaded.end() && !record->second.writing && SamePlan(*entry, *record->second.entry)) {
 						record->second.topologySaved |= topologyOnDisk;
-						++stats.prepared;
-						stats.preparedBytes += idBytes;
-						if (prepared->payload) {
-							++stats.baked;
-							stats.topologyBytes += prepared->payload->links.CapacityBytes();
-							graphsWithTopology.insert(candidate.key.graph);
+						if (prepared && !record->second.prepared && !record->second.retryAfter) {
+							auto& variants = preparedGraphs[candidate.key.graph].shapes;
+							if (std::ranges::find(variants, candidate.key.shape) == variants.end()) variants.push_back(candidate.key.shape);
+							record->second.prepared = prepared;
+							++stats.prepared;
+							stats.preparedBytes += idBytes;
+							if (prepared->payload) {
+								++stats.baked;
+								stats.topologyBytes += prepared->payload->links.CapacityBytes();
+								graphsWithTopology.insert(candidate.key.graph);
+							}
 						}
 					}
 				} else {
@@ -668,7 +670,14 @@ namespace GraphCache
 			const auto item = offlineGraphs.find(graph);
 			if (item != offlineGraphs.end() && std::ranges::any_of(item->second.plans, [&](const auto& plan) {
 				return plan.get() == &expected;
-			})) item->second.exactOnly = true;
+			})) {
+				item->second.exactOnly = true;
+				if (mismatch == PreparedMismatch::differentShape) {
+					if (const auto found = preparedGraphs.find(graph); found != preparedGraphs.end()) {
+						found->second.requiresExactLookup = true;
+					}
+				}
+			}
 			return;
 		}
 		const auto found = preparedGraphs.find(graph);
@@ -678,6 +687,9 @@ namespace GraphCache
 		if (record == loaded.end() || record->second.prepared.get() != &expected) return;
 		if (mismatch == PreparedMismatch::differentShape) {
 			found->second.requiresExactLookup = true;
+			if (const auto item = offlineGraphs.find(graph); item != offlineGraphs.end()) {
+				item->second.exactOnly = true;
+			}
 			return;
 		}
 		record->second.topologySaved = false;

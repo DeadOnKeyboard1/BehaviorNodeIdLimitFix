@@ -16,7 +16,7 @@ namespace
 	using Path = std::filesystem::path;
 	using OfflineGraph::Candidate;
 	using OfflineGraph::Status;
-	constexpr std::uint32_t format = 0x3142474fu;
+	constexpr std::uint32_t format = 0x3242474fu;
 	constexpr std::uint64_t minSource = (GraphPlan::nodeThreshold + 1u) * 72;
 	constexpr std::uint64_t maxSource = 64u << 20;
 	constexpr std::uint64_t totalSourceBytes = 512u << 20;
@@ -125,7 +125,7 @@ namespace
 	}
 
 	std::optional<OfflineGraph::Analysis> AnalyzeSource(HANDLE file, const SourceStamp& stamp,
-		OfflineGraph::Summary& summary, const std::atomic_bool& stop, HkxTiming::File& timing)
+		OfflineGraph::Summary& summary, const std::atomic_bool& stop, HkxTiming::File& timing, std::vector<char>& sourceBuffer)
 	{
 		auto& totalRead = summary.sourceBytesRead;
 		std::array<char, OfflineGraph::packfileHeaderBytes> header;
@@ -142,9 +142,10 @@ namespace
 			return {};
 		}
 		if (stop.load(std::memory_order_relaxed)) return {};
-		auto bytes = std::make_unique_for_overwrite<char[]>(static_cast<std::size_t>(stamp.size));
-		std::memcpy(bytes.get(), header.data(), header.size());
-		const std::span data{bytes.get(), static_cast<std::size_t>(stamp.size)};
+		const auto fullSize = static_cast<std::size_t>(stamp.size);
+		sourceBuffer.resize(fullSize);
+		std::memcpy(sourceBuffer.data(), header.data(), header.size());
+		const std::span data{sourceBuffer.data(), fullSize};
 		if (!ReadSource(file, data.subspan(header.size()), totalRead, stop, timing)) return {};
 		const auto decodeStart = timing.Now();
 		auto result = OfflineGraph::Analyze(data, stop);
@@ -350,6 +351,7 @@ namespace OfflineGraph
 			std::vector<std::pair<std::uint64_t, bool>> ntfsVolumes;
 			ntfsVolumes.reserve(4);
 			std::vector<char> cacheBuffer;
+			std::vector<char> sourceBuffer;
 			for (const auto& source : files) {
 				if (stop.load(std::memory_order_relaxed)) break;
 				const auto& path = source.path;
@@ -367,9 +369,9 @@ namespace OfflineGraph
 							const auto cache = CacheName(directory, path, meshes);
 							auto result = ReadCache(cache, *stamp, cacheBuffer);
 							const bool reused = result.has_value();
-							if (!result) result = AnalyzeSource(handle, *stamp, summary, stop, timing);
+							if (!result) result = AnalyzeSource(handle, *stamp, summary, stop, timing, sourceBuffer);
 							if (result && result->status != Status::cancelled &&
-								!stop.load(std::memory_order_relaxed) && Identify(handle) == stamp) {
+								!stop.load(std::memory_order_relaxed) && (reused || Identify(handle) == stamp)) {
 								if (reused) ++summary.reused;
 								else {
 									if (result->candidate) ++summary.built;

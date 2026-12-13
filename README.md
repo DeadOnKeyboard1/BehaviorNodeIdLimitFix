@@ -1,4 +1,4 @@
-# Behavior Node ID Limit Fix (`2.5.5`)
+# Behavior Node ID Limit Fix (`2.6.0`)
 
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows-737373?style=for-the-badge)](https://learn.microsoft.com/en-us/windows/)
 [![Skyrim: 1.7.104.0](https://img.shields.io/badge/Skyrim-1.7.104.0-007ec6?style=for-the-badge)](#target-runtimes--compatibility-status)
@@ -15,7 +15,7 @@ Behavior Node ID Limit Fix is a native C++23 SKSE64 plugin by DeadOnKeyboard (`D
 
 | Skyrim Runtime | Matching SKSE | Evidence & Status |
 | :--- | :--- | :--- |
-| **1.7.104.0** (Primary AE) | **2.3.1** | Statically verified (call hooks, child vtables, and full Havok insert routine); logic user-confirmed in `2.5.3`, rebuilt `2.5.5` version metadata requires quick in-game regression check |
+| **1.7.104.0** (Primary AE) | **2.3.1** | Statically verified (call hooks, child vtables/wrappers, and full Havok insert routine); logic user-confirmed in `2.5.3`, rebuilt `2.6.0` requires in-game regression check |
 | **1.6.1170.0** (Steam AE) | **2.2.8** | Statically verified (locally unpacked analysis copy + Address Library); **Requires in-game test** |
 | **1.5.97.0** (SE) | **2.0.20** | Statically verified (locally unpacked analysis copy + Address Library); **Requires in-game test** |
 

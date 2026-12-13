@@ -60,9 +60,22 @@ namespace AnimationPreload
 
 		[[nodiscard]] static Stamp Identify(const std::filesystem::path& path) noexcept;
 		void Load(const std::atomic_bool* stop, Clock::time_point deadline) noexcept;
+		struct StringHash
+		{
+			using is_transparent = void;
+			std::size_t operator()(std::wstring_view value) const noexcept
+			{
+				return std::hash<std::wstring_view>{}(value);
+			}
+		};
+		struct StringEqual
+		{
+			using is_transparent = void;
+			bool operator()(std::wstring_view lhs, std::wstring_view rhs) const noexcept { return lhs == rhs; }
+		};
 		std::filesystem::path root;
 		std::filesystem::path file;
-		std::unordered_map<std::wstring, Snapshot> snapshots;
+		std::unordered_map<std::wstring, Snapshot, StringHash, StringEqual> snapshots;
 		std::optional<std::uint64_t> savedChecksum;
 		std::size_t savedBytes{};
 		unsigned visitSequence{};

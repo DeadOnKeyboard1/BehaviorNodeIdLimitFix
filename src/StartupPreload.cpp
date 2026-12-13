@@ -76,12 +76,23 @@ namespace
 	void PaintProgress(HWND window, const WindowState& state) noexcept
 	{
 		PAINTSTRUCT paint{};
-		const HDC dc = BeginPaint(window, &paint);
-		if (!dc) return;
-		const auto scale = [&](int value) { return MulDiv(value, static_cast<int>(state.dpi), 96); };
-		const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+		const HDC screenDc = BeginPaint(window, &paint);
+		if (!screenDc) return;
 		RECT bounds{};
 		GetClientRect(window, &bounds);
+		const int clientW = (std::max)(0l, bounds.right - bounds.left);
+		const int clientH = (std::max)(0l, bounds.bottom - bounds.top);
+		HDC dc = CreateCompatibleDC(screenDc);
+		HBITMAP backBitmap = dc && clientW > 0 && clientH > 0 ? CreateCompatibleBitmap(screenDc, clientW, clientH) : nullptr;
+		HGDIOBJ oldBitmap = backBitmap ? SelectObject(dc, backBitmap) : nullptr;
+		if (!oldBitmap) {
+			if (backBitmap) DeleteObject(backBitmap);
+			if (dc) DeleteDC(dc);
+			dc = screenDc;
+			backBitmap = nullptr;
+		}
+		const auto scale = [&](int value) { return MulDiv(value, static_cast<int>(state.dpi), 96); };
+		const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
 		SetDCBrushColor(dc, RGB(26, 30, 34));
 		FillRect(dc, &bounds, brush);
 
@@ -114,6 +125,12 @@ namespace
 				swprintf_s(count, std::size(count), L"%ls  %d / %d", label, checked, total));
 		if (length > 0) TextOutW(dc, padding, scale(40), count, length);
 		SelectObject(dc, previous);
+		if (backBitmap) {
+			BitBlt(screenDc, 0, 0, clientW, clientH, dc, 0, 0, SRCCOPY);
+			SelectObject(dc, oldBitmap);
+			DeleteObject(backBitmap);
+			DeleteDC(dc);
+		}
 		EndPaint(window, &paint);
 	}
 
@@ -153,6 +170,7 @@ namespace
 			return 0;
 		}
 		case WM_DESTROY:
+			KillTimer(window, refreshTimer);
 			PostQuitMessage(0);
 			return 0;
 		}
@@ -197,7 +215,7 @@ namespace
 			const int x = area.left + (area.right - area.left - width) / 2;
 			const int y = area.top + (area.bottom - area.top - height) / 2;
 			const auto window = CreateWindowExW(WS_EX_APPWINDOW, windowClass, L"Skyrim startup",
-				WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, width, height,
+				WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, x, y, width, height,
 				nullptr, nullptr, module, &state);
 			if (window) {
 				RECT client{};
@@ -215,8 +233,10 @@ namespace
 							SendMessageW(window, WM_CLOSE, 0, 0);
 							continue;
 						}
-						TranslateMessage(&message);
-						DispatchMessageW(&message);
+						if (!IsDialogMessageW(window, &message)) {
+							TranslateMessage(&message);
+							DispatchMessageW(&message);
+						}
 					}
 				}
 				if (IsWindow(window)) DestroyWindow(window);

@@ -45,6 +45,7 @@ namespace
 
 	// Verified Havok / BShkb offsets across Skyrim SE 1.5.97 / AE 1.6.1170 / AE 1.7.104
 	static_assert(offsetof(RE::hkbNode, id) == 0x40);
+	static_assert(std::is_same_v<decltype(RE::hkbNode::id), std::uint16_t>);
 	static_assert(offsetof(RE::hkbBehaviorGraph, rootGenerator) == 0x80);
 	static_assert(offsetof(RE::hkbBehaviorGraph, globalTransitionData) == 0xB0);
 	static_assert(offsetof(RE::hkbBehaviorGraph, activeNodes) == 0x98);
@@ -392,8 +393,8 @@ namespace
 			buffers.childScratch.clear();
 			buffers.links.Reset(false);
 			retainVector(cached.childScratch, buffers.childScratch);
-			retainVector(cached.buckets, buffers.buckets);
 			retainVector(cached.nodes, buffers.nodes);
+			retainVector(cached.buckets, buffers.buckets);
 			retain(cached.links, buffers.links, cached.links.CapacityBytes(), buffers.links.CapacityBytes());
 		}
 	};
@@ -464,6 +465,7 @@ namespace
 	};
 
 	[[nodiscard]] bool WritableSpan(std::uintptr_t address, std::size_t bytes, std::size_t alignment) noexcept;
+	[[nodiscard]] bool ReadableSpan(std::uintptr_t address, std::size_t bytes, std::size_t alignment) noexcept;
 
 	// The native getChildren implementations grow through the Havok heap
 	// allocator. Its array reserve clears the non-owning bit on replacement.
@@ -506,6 +508,33 @@ namespace
 		}
 	};
 
+	struct VerifiedNodeWrapper
+	{
+		VerifiedClass cls{};
+		std::uintptr_t slot8{};
+		std::uintptr_t slot9{};
+		bool skipIfNull{};
+
+		[[nodiscard]] bool Matches(const std::uintptr_t* vtable) const noexcept
+		{
+			return slot8 && slot9 && cls.Matches(vtable) && vtable[8] == slot8 && vtable[9] == slot9;
+		}
+	};
+
+	struct VerifiedPtrArray
+	{
+		VerifiedClass cls{};
+		std::uintptr_t slot8{};
+		std::uintptr_t slot9{};
+		std::size_t arrayOffset{};
+		std::size_t countOffset{};
+
+		[[nodiscard]] bool Matches(const std::uintptr_t* vtable) const noexcept
+		{
+			return slot8 && slot9 && cls.Matches(vtable) && vtable[8] == slot8 && vtable[9] == slot9;
+		}
+	};
+
 	struct LeafMethods
 	{
 		std::uintptr_t bound{};
@@ -516,16 +545,40 @@ namespace
 		VerifiedClass tweener{};
 		VerifiedClass modGen{};
 		std::uintptr_t modGenChildrenMethod{};
+		VerifiedClass blendTransition{};
+		std::uintptr_t blendTransitionChildrenMethod{};
 		VerifiedClass stateMachine{};
-		VerifiedClass manualSelector{};
-		VerifiedClass blender{};
-		VerifiedClass modifierList{};
-		VerifiedClass behaviorRef{};
+		std::array<VerifiedNodeWrapper, 4> singleChildWrappers{};
+		std::array<VerifiedPtrArray, 2> ptrArrayContainers{};
+		std::array<VerifiedClass, 11> extraLeaves{};
+		std::array<VerifiedClass, 11> nonMachineClasses{};
+
+		[[nodiscard]] std::optional<bool> MatchSingleChild(const std::uintptr_t* table) const noexcept
+		{
+			if (!table) return std::nullopt;
+			for (const auto& wrapper : singleChildWrappers) {
+				if (wrapper.Matches(table)) return wrapper.skipIfNull;
+			}
+			return std::nullopt;
+		}
+
+		[[nodiscard]] const VerifiedPtrArray* MatchPtrArray(const std::uintptr_t* table) const noexcept
+		{
+			if (!table) return nullptr;
+			for (const auto& container : ptrArrayContainers) {
+				if (container.Matches(table)) return &container;
+			}
+			return nullptr;
+		}
 
 		[[nodiscard]] bool IsVerifiedNonMachineLeafBody(const std::uintptr_t* table) const noexcept
 		{
-			return clip.Matches(table) || (nullClassMethod && table[1] == nullClassMethod) ||
-				evalExpr.Matches(table) || tweener.Matches(table);
+			if (clip.Matches(table) || (nullClassMethod && table[1] == nullClassMethod) ||
+				evalExpr.Matches(table) || tweener.Matches(table)) return true;
+			for (const auto& leafClass : extraLeaves) {
+				if (leafClass.Matches(table)) return true;
+			}
+			return false;
 		}
 
 		[[nodiscard]] bool IsVerifiedNonMachineLeaf(const std::uintptr_t* table) const noexcept
@@ -544,6 +597,11 @@ namespace
 			return table && modGen.Matches(table) && table[8] == bound && table[9] == modGenChildrenMethod;
 		}
 
+		[[nodiscard]] bool IsVerifiedBlendTransitionWithBound(const std::uintptr_t* table) const noexcept
+		{
+			return blendTransition.Matches(table) && table[9] == blendTransitionChildrenMethod;
+		}
+
 		[[nodiscard]] bool IsVerifiedStateMachine(const std::uintptr_t* table) const noexcept
 		{
 			return table && stateMachine.Matches(table);
@@ -551,9 +609,13 @@ namespace
 
 		[[nodiscard]] bool IsVerifiedKnownNonMachine(const std::uintptr_t* table) const noexcept
 		{
-			return IsVerifiedNonMachineLeafBody(table) || IsVerifiedModGen(table) ||
-				manualSelector.Matches(table) || blender.Matches(table) ||
-				modifierList.Matches(table) || behaviorRef.Matches(table);
+			if (IsVerifiedNonMachineLeafBody(table) || IsVerifiedModGen(table) ||
+				blendTransition.Matches(table) || MatchSingleChild(table).has_value() ||
+				MatchPtrArray(table) != nullptr) return true;
+			for (const auto& cls : nonMachineClasses) {
+				if (cls.Matches(table)) return true;
+			}
+			return false;
 		}
 	};
 
@@ -575,6 +637,27 @@ namespace
 		return static_cast<std::uintptr_t>(static_cast<std::intptr_t>(target + 7) + displacement);
 	}
 
+	template <std::size_t kExpectedBytes, std::size_t kMaskedCount>
+	[[nodiscard]] bool MatchesMaskedMethod(std::uintptr_t fn, std::uint64_t expectedHash,
+		std::array<std::size_t, kMaskedCount> dispOffsets, std::initializer_list<std::size_t> callOffsets) noexcept
+	{
+		if (ExecutableBytes(fn, true) < kExpectedBytes) return false;
+		const auto* bytes = reinterpret_cast<const std::uint8_t*>(fn);
+		for (const auto callOff : callOffsets) {
+			if (callOff + 5 > kExpectedBytes || bytes[callOff] != 0xE8 ||
+				!IsExecutableTextAddress(DecodeCallRel32(fn + callOff))) return false;
+		}
+		std::array<std::uint8_t, kExpectedBytes> copy{};
+		std::memcpy(copy.data(), bytes, kExpectedBytes);
+		for (const auto disp : dispOffsets) {
+			if (disp + 4 > kExpectedBytes) return false;
+			std::memset(copy.data() + disp, 0, 4);
+		}
+		std::uint64_t hash = 14695981039346656037ULL;
+		for (const auto byte : copy) hash = (hash ^ byte) * 1099511628211ULL;
+		return hash == expectedHash;
+	}
+
 	[[nodiscard]] bool IsVerifiedModGenChildren(std::uintptr_t fn) noexcept
 	{
 		constexpr std::size_t kExpectedBytes = 243;
@@ -583,18 +666,23 @@ namespace
 		const auto* bytes = reinterpret_cast<const std::uint8_t*>(fn);
 		// Reverify direct generator (+0x50) and modifier (+0x48) loads plus helper calls inside .text.
 		if (!BytesEqual(bytes + 0x5D, {0x48, 0x8B, 0x45, 0x50}) ||
-			!BytesEqual(bytes + 0xB2, {0x48, 0x8B, 0x45, 0x48}) ||
-			bytes[0x4B] != 0xE8 || bytes[0xA0] != 0xE8 ||
-			!IsExecutableTextAddress(DecodeCallRel32(fn + 0x4B)) ||
-			!IsExecutableTextAddress(DecodeCallRel32(fn + 0xA0))) return false;
-		std::array<std::uint8_t, kExpectedBytes> copy{};
-		std::memcpy(copy.data(), bytes, kExpectedBytes);
-		for (const std::size_t disp : {0x31u, 0x4Cu, 0x86u, 0xA1u}) {
-			std::memset(copy.data() + disp, 0, 4);
-		}
-		std::uint64_t hash = 14695981039346656037ULL;
-		for (const auto byte : copy) hash = (hash ^ byte) * 1099511628211ULL;
-		return hash == kMaskedFnv1a;
+			!BytesEqual(bytes + 0xB2, {0x48, 0x8B, 0x45, 0x48})) return false;
+		return MatchesMaskedMethod<kExpectedBytes>(fn, kMaskedFnv1a, std::array<std::size_t, 4>{0x31u, 0x4Cu, 0x86u, 0xA1u},
+			{0x4Bu, 0xA0u});
+	}
+
+	[[nodiscard]] bool IsVerifiedBlendTransitionChildren(std::uintptr_t fn) noexcept
+	{
+		if (ExecutableBytes(fn, true) < 9) return false;
+		const auto* bytes = reinterpret_cast<const std::uint8_t*>(fn);
+		// Native hkbBlendingTransitionEffect::getChildren only adds children when (flags & 1) is set.
+		if (!BytesEqual(bytes, {0xF6, 0xC2, 0x01, 0x0F, 0x84})) return false;
+		std::int32_t displacement{};
+		std::memcpy(&displacement, bytes + 5, sizeof(displacement));
+		const auto retAddress = static_cast<std::intptr_t>(fn + 9) + displacement;
+		if (retAddress <= 0) return false;
+		const auto target = static_cast<std::uintptr_t>(retAddress);
+		return ExecutableBytes(target, true) >= 1 && *reinterpret_cast<const std::uint8_t*>(target) == 0xC3;
 	}
 
 	LeafMethods BuildVerifiedLeafMethods()
@@ -631,20 +719,116 @@ namespace
 		verifyNonMachine(RE::VTABLE_hkbClipGenerator[0].address(), result.clip);
 		verifyNonMachine(RE::VTABLE_hkbEvaluateExpressionModifier[0].address(), result.evalExpr);
 		verifyNonMachine(RE::VTABLE_BSTweenerModifier[0].address(), result.tweener);
-		verifyNonMachineClass(RE::VTABLE_hkbManualSelectorGenerator[0].address(), result.manualSelector);
-		verifyNonMachineClass(RE::VTABLE_hkbBlenderGenerator[0].address(), result.blender);
-		verifyNonMachineClass(RE::VTABLE_hkbModifierList[0].address(), result.modifierList);
-		verifyNonMachineClass(RE::VTABLE_hkbBehaviorReferenceGenerator[0].address(), result.behaviorRef);
+		const std::array extraLeafVtables{
+			RE::VTABLE_BSLookAtModifier[0].address(),
+			RE::VTABLE_BSLimbIKModifier[0].address(),
+			RE::VTABLE_BSIStateManagerModifier[0].address(),
+			RE::VTABLE_BSTimerModifier[0].address(),
+			RE::VTABLE_BSEventEveryNEventsModifier[0].address(),
+			RE::VTABLE_BSEventOnFalseToTrueModifier[0].address(),
+			RE::VTABLE_BSInterpValueModifier[0].address(),
+			RE::VTABLE_BSPassByTargetTriggerModifier[0].address(),
+			RE::VTABLE_hkbReferencePoseGenerator[0].address(),
+			RE::VTABLE_BGSGamebryoSequenceGenerator[0].address(),
+			RE::VTABLE_BSRagdollContactListenerModifier[0].address()
+		};
+		for (std::size_t idx = 0; idx < result.extraLeaves.size(); ++idx) {
+			verifyNonMachine(extraLeafVtables[idx], result.extraLeaves[idx]);
+		}
+		const std::array nonMachineVtables{
+			RE::VTABLE_hkbManualSelectorGenerator[0].address(),
+			RE::VTABLE_hkbBlenderGenerator[0].address(),
+			RE::VTABLE_hkbPoseMatchingGenerator[0].address(),
+			RE::VTABLE_hkbModifierList[0].address(),
+			RE::VTABLE_hkbBehaviorReferenceGenerator[0].address(),
+			RE::VTABLE_hkbEventDrivenModifier[0].address(),
+			RE::VTABLE_BSiStateTaggingGenerator[0].address(),
+			RE::VTABLE_BSBoneSwitchGenerator[0].address(),
+			RE::VTABLE_BSCyclicBlendTransitionGenerator[0].address(),
+			RE::VTABLE_BSOffsetAnimationGenerator[0].address(),
+			RE::VTABLE_BSSynchronizedClipGenerator[0].address()
+		};
+		for (std::size_t idx = 0; idx < result.nonMachineClasses.size(); ++idx) {
+			verifyNonMachineClass(nonMachineVtables[idx], result.nonMachineClasses[idx]);
+		}
 		if (const auto* activeMod = ReadOnlyVtable(RE::VTABLE_BSIsActiveModifier[0].address(), rdata, 10);
 			activeMod && ExecutableBytes(activeMod[1], true) >= 3 &&
 			BytesEqual(reinterpret_cast<const std::uint8_t*>(activeMod[1]), {0x33, 0xC0, 0xC3})) {
 			result.nullClassMethod = activeMod[1];
 		}
+		const auto verifySingleChild = [&](std::uintptr_t vtableAddr, bool usesNullClass, bool skipIfNull,
+			std::initializer_list<std::uint8_t> slot8Prefix, auto checkSlot9) -> VerifiedNodeWrapper {
+			const auto* vt = ReadOnlyVtable(vtableAddr, rdata, 10);
+			if (!vt) return {};
+			if (usesNullClass) {
+				if (!result.nullClassMethod || vt[1] != result.nullClassMethod) return {};
+			} else if (const auto type = DecodeClassTypeTarget(vt[1]); !type || *type == smType) {
+				return {};
+			}
+			if (slot8Prefix.size() == 0) {
+				if (vt[8] != bound) return {};
+			} else if (ExecutableBytes(vt[8], true) < slot8Prefix.size() ||
+				!BytesEqual(reinterpret_cast<const std::uint8_t*>(vt[8]), slot8Prefix)) {
+				return {};
+			}
+			return checkSlot9(vt[9]) ? VerifiedNodeWrapper{{vt, vt[1]}, vt[8], vt[9], skipIfNull} : VerifiedNodeWrapper{};
+		};
+		result.singleChildWrappers[0] = verifySingleChild(RE::VTABLE_hkbModifierWrapper[0].address(), true, false, {},
+			[](std::uintptr_t fn) noexcept {
+				return MatchesMaskedMethod<114>(fn, 0xf644a15a520f6dc9ULL, std::array<std::size_t, 2>{0x2Fu, 0x4Au}, {0x49u}) &&
+					BytesEqual(reinterpret_cast<const std::uint8_t*>(fn) + 0x60, {0x48, 0x8B, 0x46, 0x50});
+			});
+		result.singleChildWrappers[1] = verifySingleChild(RE::VTABLE_hkbDelayedModifier[0].address(), true, false, {},
+			[](std::uintptr_t fn) noexcept {
+				return MatchesMaskedMethod<131>(fn, 0x525ff29f3e5b0b95ULL, std::array<std::size_t, 2>{0x40u, 0x5Bu}, {0x5Au}) &&
+					BytesEqual(reinterpret_cast<const std::uint8_t*>(fn) + 0x71, {0x48, 0x8B, 0x43, 0x50});
+			});
+		result.singleChildWrappers[2] = verifySingleChild(RE::VTABLE_hkbEventDrivenModifier[0].address(), false, false, {},
+			[](std::uintptr_t fn) noexcept {
+				return MatchesMaskedMethod<131>(fn, 0x27e94a4de68a675eULL, std::array<std::size_t, 2>{0x40u, 0x5Bu}, {0x5Au}) &&
+					BytesEqual(reinterpret_cast<const std::uint8_t*>(fn) + 0x71, {0x48, 0x8B, 0x43, 0x50});
+			});
+		result.singleChildWrappers[3] = verifySingleChild(RE::VTABLE_BSiStateTaggingGenerator[0].address(), false, true,
+			{0x33, 0xC0, 0x48, 0x39, 0x41, 0x50, 0x0F, 0x95, 0xC0, 0xC3}, [](std::uintptr_t fn) noexcept {
+				return MatchesMaskedMethod<130>(fn, 0xb5c0a6f16f327d5dULL, std::array<std::size_t, 2>{0x31u, 0x4Cu}, {0x4Bu}) &&
+					BytesEqual(reinterpret_cast<const std::uint8_t*>(fn) + 0x62, {0x48, 0x8B, 0x46, 0x50});
+			});
+		const auto verifyPtrArray = [&](std::uintptr_t vtableAddr, std::size_t arrayOffset, std::size_t countOffset,
+			auto checkSlot8, auto checkSlot9) -> VerifiedPtrArray {
+			const auto* vt = ReadOnlyVtable(vtableAddr, rdata, 10);
+			if (!vt) return {};
+			const auto type = DecodeClassTypeTarget(vt[1]);
+			if (!type || *type == smType || !checkSlot8(vt[8]) || !checkSlot9(vt[9])) return {};
+			return {{vt, vt[1]}, vt[8], vt[9], arrayOffset, countOffset};
+		};
+		result.ptrArrayContainers[0] = verifyPtrArray(RE::VTABLE_hkbManualSelectorGenerator[0].address(), 0x48, 0x50,
+			[](std::uintptr_t fn) noexcept {
+				return MatchesMaskedMethod<14>(fn, 0x6eb8b56b4dba0db4ULL, std::array<std::size_t, 0>{}, {});
+			},
+			[](std::uintptr_t fn) noexcept {
+				return MatchesMaskedMethod<261>(fn, 0x96622af5f2bc751eULL,
+					std::array<std::size_t, 4>{47u, 74u, 151u, 174u}, {73u, 173u});
+			});
+		result.ptrArrayContainers[1] = verifyPtrArray(RE::VTABLE_hkbModifierList[0].address(), 0x50, 0x58,
+			[](std::uintptr_t fn) noexcept {
+				return MatchesMaskedMethod<18>(fn, 0xf7a425a54bec7020ULL, std::array<std::size_t, 0>{}, {});
+			},
+			[](std::uintptr_t fn) noexcept {
+				return MatchesMaskedMethod<170>(fn, 0xbdcf2979d43c34cfULL,
+					std::array<std::size_t, 2>{70u, 93u}, {92u});
+			});
 		if (const auto* modGen = ReadOnlyVtable(RE::VTABLE_hkbModifierGenerator[0].address(), rdata, 10);
 			modGen && modGen[8] == bound && IsVerifiedModGenChildren(modGen[9])) {
 			if (const auto mgType = DecodeClassTypeTarget(modGen[1]); mgType && *mgType != smType) {
 				result.modGen = {modGen, modGen[1]};
 				result.modGenChildrenMethod = modGen[9];
+			}
+		}
+		if (const auto* blend = ReadOnlyVtable(RE::VTABLE_hkbBlendingTransitionEffect[0].address(), rdata, 10);
+			blend && blend[8] == bound && IsVerifiedBlendTransitionChildren(blend[9])) {
+			if (const auto blendType = DecodeClassTypeTarget(blend[1]); blendType && *blendType != smType) {
+				result.blendTransition = {blend, blend[1]};
+				result.blendTransitionChildrenMethod = blend[9];
 			}
 		}
 		if (const auto* stateMachine = ReadOnlyVtable(RE::VTABLE_hkbStateMachine[0].address(), rdata, 2)) {
@@ -689,40 +873,57 @@ namespace
 			largeChildren(scratch), analysis(ticket) {}
 
 		template <class Visit>
-		bool Read(RE::hkbNode* node, const LeafMethods& leaf, std::size_t& verifiedLeaves, Visit visit)
-		{
-			const auto* vtable = *reinterpret_cast<const std::uintptr_t* const*>(node);
-			return ReadWithVtable(node, vtable, leaf, verifiedLeaves, visit);
-		}
-
-		template <class Visit>
 		bool ReadWithVtable(RE::hkbNode* node, const std::uintptr_t* vtable,
 			const LeafMethods& leaf, std::size_t& verifiedLeaves, Visit visit)
 		{
 			if (!vtable || !vtable[8] || !vtable[9]) return false;
-			if (vtable[8] == leaf.bound) {
-				if (vtable[9] == leaf.children) {
+			if (const auto skipIfNull = leaf.MatchSingleChild(vtable)) {
+				if (!analysis.IsCurrent()) return false;
+				RE::hkbNode* child{};
+				std::memcpy(&child, reinterpret_cast<const std::byte*>(node) + 0x50, sizeof(child));
+				++verifiedLeaves;
+				return visit((child || !*skipIfNull) ? 1u : 0u, [child](std::size_t) noexcept { return child; });
+			}
+			if (const auto* arr = leaf.MatchPtrArray(vtable)) {
+				if (!analysis.IsCurrent()) return false;
+				const auto* raw = reinterpret_cast<const std::byte*>(node);
+				RE::hkbNode* const* data{};
+				std::int32_t count{};
+				std::memcpy(&data, raw + arr->arrayOffset, sizeof(data));
+				std::memcpy(&count, raw + arr->countOffset, sizeof(count));
+				if (count < 0 || count > kMaxChildrenPerNode) return false;
+				if (count > 0 && !ReadableSpan(reinterpret_cast<std::uintptr_t>(data),
+					static_cast<std::size_t>(count) * sizeof(RE::hkbNode*), alignof(RE::hkbNode*))) return false;
+				++verifiedLeaves;
+				return visit(static_cast<std::size_t>(count), [data](std::size_t idx) noexcept { return data[idx]; });
+			}
+			if (leaf.children && vtable[9] == leaf.children) {
+				++verifiedLeaves;
+				return visit(0u, [](std::size_t) noexcept -> RE::hkbNode* { return nullptr; });
+			}
+			if (leaf.bound && vtable[8] == leaf.bound) {
+				if (leaf.IsVerifiedBlendTransitionWithBound(vtable)) {
 					++verifiedLeaves;
-					return visit(std::span<const NodeChildInfo>{});
+					return visit(0u, [](std::size_t) noexcept -> RE::hkbNode* { return nullptr; });
 				}
 				if (leaf.IsVerifiedModGenWithBound(vtable)) {
 					if (!analysis.IsCurrent()) return false;
 					const auto* raw = reinterpret_cast<const std::byte*>(node);
-					RE::hkbNode* gen{};
-					RE::hkbNode* mod{};
-					std::memcpy(&gen, raw + 0x50, sizeof(gen));
-					std::memcpy(&mod, raw + 0x48, sizeof(mod));
-					const std::array<NodeChildInfo, 2> fast{{{gen, nullptr}, {mod, nullptr}}};
+					RE::hkbNode* fast[2]{};
+					std::memcpy(&fast[0], raw + 0x50, sizeof(fast[0]));
+					std::memcpy(&fast[1], raw + 0x48, sizeof(fast[1]));
 					++verifiedLeaves;
-					return visit(std::span<const NodeChildInfo>{fast.data(), mod ? 2u : 1u});
+					return visit(fast[1] ? 2u : 1u, [&fast](std::size_t idx) noexcept { return fast[idx]; });
 				}
 			}
 			using GetMaxNumChildren = std::int32_t (*)(RE::hkbNode*, std::int32_t);
 			using GetChildren = void (*)(RE::hkbNode*, std::int32_t, NodeChildrenInfo&);
 			const auto maxChildren = reinterpret_cast<GetMaxNumChildren>(vtable[8])(node, 0);
 			if (!analysis.IsCurrent()) return false;
-			if (maxChildren == 0) return visit(std::span<const NodeChildInfo>{});
 			if (maxChildren < 0 || maxChildren > kMaxChildrenPerNode) return false;
+			// Native Havok (e.g. disabled hkbModifierList across SE 1.5.97 / AE 1.6.1170 / AE 1.7.104)
+			// can return maxChildren == 0 while getChildren(node, 0) still emits all children.
+			// Always invoke vtable[9] unless it is the verified empty-ret0 leaf routine.
 
 			const std::size_t neededCapacity = static_cast<std::size_t>(maxChildren) + 16;
 			if (childCount < neededCapacity) {
@@ -754,11 +955,13 @@ namespace
 				!GraphPlan::ValidChildArray(childArr.size, capacity, childArr.data != nullptr) ||
 				(childArr.data == childBuffer && (capacity != childCount || !(flags & kDontDeallocateFlag))) ||
 				(childArr.data != childBuffer && !ownership.replacement)) return false;
-			return visit(std::span<const NodeChildInfo>{childArr.data, static_cast<std::size_t>(childArr.size)});
+			const auto* entries = childArr.data;
+			return visit(static_cast<std::size_t>(childArr.size),
+				[entries](std::size_t idx) noexcept { return entries[idx].node; });
 		}
 
 	private:
-		std::array<NodeChildInfo, 128> localChildren{};
+		std::array<NodeChildInfo, 128> localChildren;
 		std::vector<NodeChildInfo>& largeChildren;
 		const GraphLifecycle::Analyses::Ticket& analysis;
 		NodeChildInfo* childBuffer = localChildren.data();
@@ -772,29 +975,8 @@ namespace
 	{
 		if (!analysis.IsCurrent()) return false;
 		const auto* vtable = *reinterpret_cast<const std::uintptr_t* const*>(node);
-		if (vtable && leaf.bound && vtable[8] == leaf.bound) {
-			if (vtable[9] == leaf.children && leaf.IsVerifiedNonMachineLeafBody(vtable)) {
-				// The verified methods have no callbacks and this node never supplies a child.
-				++verifiedTypes;
-				++verifiedLeaves;
-				return !expectedMachine && check(0, [](std::size_t) -> RE::hkbNode* { return nullptr; });
-			}
-			if (leaf.IsVerifiedModGenWithBound(vtable)) {
-				++verifiedTypes;
-				if (expectedMachine) return false;
-				++verifiedLeaves;
-				const auto* raw = reinterpret_cast<const std::byte*>(node);
-				RE::hkbNode* fast[2]{};
-				std::memcpy(&fast[0], raw + 0x50, sizeof(fast[0]));
-				std::memcpy(&fast[1], raw + 0x48, sizeof(fast[1]));
-				const std::size_t count = fast[1] ? 2 : 1;
-				return check(count, [&fast](std::size_t index) { return fast[index]; });
-			}
-		}
 		const auto matchLinks = [&] {
-			return children.ReadWithVtable(node, vtable, leaf, verifiedLeaves, [&](std::span<const NodeChildInfo> live) {
-				return check(live.size(), [&](std::size_t index) { return live[index].node; });
-			});
+			return children.ReadWithVtable(node, vtable, leaf, verifiedLeaves, check);
 		};
 		if constexpr (classifyFirst) {
 			return IsStateMachineWithVtable(node, vtable, leaf, verifiedTypes) == expectedMachine &&
@@ -849,17 +1031,17 @@ namespace
 				return IsStateMachineWithVtable(node, vtable, leaf, verifiedTypes);
 			}, observedIsMachine);
 			if (!analysis.IsCurrent()) return false;
-			const bool valid = children.ReadWithVtable(node, vtable, leaf, verifiedLeaves, [&](std::span<const NodeChildInfo> live) {
-				if (live.empty()) {
+			const bool valid = children.ReadWithVtable(node, vtable, leaf, verifiedLeaves, [&](std::size_t count, auto childAt) {
+				if (!count) {
 					if (!foldEmptyNodes) signature.Add(0);
 					++emptyNodes;
 					return true;
 				}
 				flushEmptyNodes();
-				signature.Add(static_cast<std::uint32_t>(live.size()));
-				auto saved = storage.links.RecordChildren(live.size());
-				for (std::size_t j = 0; j < live.size(); ++j) {
-					const auto child = live[j].node;
+				signature.Add(static_cast<std::uint32_t>(count));
+				auto saved = storage.links.RecordChildren(count);
+				for (std::size_t j = 0; j < count; ++j) {
+					const auto child = childAt(j);
 					const auto index = child ? visited.FindOrAdd(child, nodes) : GraphPlan::noNode;
 					if (child && index == GraphPlan::noNode) return false;
 					signature.Add(index);
@@ -908,14 +1090,14 @@ namespace
 		}, &verified);
 	}
 
-	[[nodiscard]] bool WritableSpan(std::uintptr_t address, std::size_t bytes, std::size_t alignment) noexcept
+	[[nodiscard]] bool AccessibleSpan(std::uintptr_t address, std::size_t bytes, std::size_t alignment,
+		std::uint32_t allowedPages) noexcept
 	{
 		if (!address || address % alignment) return false;
 		while (bytes) {
 			REX::W32::MEMORY_BASIC_INFORMATION info{};
-			constexpr std::uint32_t writablePages = 0x04u | 0x08u | 0x40u | 0x80u;
 			if (!REX::W32::VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) ||
-				info.state != 0x1000u || (info.protect & 0x100u) || !(info.protect & writablePages)) return false;
+				info.state != 0x1000u || (info.protect & 0x100u) || !(info.protect & allowedPages)) return false;
 			const auto base = reinterpret_cast<std::uintptr_t>(info.baseAddress);
 			if (address < base || address - base >= info.regionSize) return false;
 			const auto checked = (std::min)(bytes, info.regionSize - (address - base));
@@ -925,6 +1107,18 @@ namespace
 			address += checked;
 		}
 		return true;
+	}
+
+	[[nodiscard]] bool WritableSpan(std::uintptr_t address, std::size_t bytes, std::size_t alignment) noexcept
+	{
+		constexpr std::uint32_t writablePages = 0x04u | 0x08u | 0x40u | 0x80u;
+		return AccessibleSpan(address, bytes, alignment, writablePages);
+	}
+
+	[[nodiscard]] bool ReadableSpan(std::uintptr_t address, std::size_t bytes, std::size_t alignment) noexcept
+	{
+		constexpr std::uint32_t readablePages = 0x02u | 0x04u | 0x08u | 0x20u | 0x40u | 0x80u;
+		return AccessibleSpan(address, bytes, alignment, readablePages);
 	}
 
 	[[nodiscard]] std::optional<std::size_t> ValidMapCapacity(const hkMapBase& map)
@@ -989,7 +1183,7 @@ namespace
 		}
 	};
 
-	using InstanceCache = InstanceTopology::Cache<const RE::hkbBehaviorGraph*, ProcessedGraph, 16>;
+	using InstanceCache = InstanceTopology::Cache<const RE::hkbBehaviorGraph*, ProcessedGraph, 64>;
 	InstanceCache processedGraphs;
 	GraphLifecycle::Analyses graphAnalyses;
 	GraphSlimming::Engine optimizer;
@@ -1376,7 +1570,21 @@ namespace
 			verifiedPrefix = (std::max)(replayPrefix, startupCheck.VerifiedPrefix());
 			startupHit = startupPlan && startupCheck.Matches(nodes.size(), signature.value, startupPlan->shape.topology);
 		}
-		if (nodes.size() <= kGraphNodeThreshold) return Outcome::belowLimit;
+		if (nodes.size() <= kGraphNodeThreshold) {
+			if (startupPlan) {
+				{
+					std::scoped_lock lock(g_compactionMutex);
+					if (!analysis.IsCurrent() || NativeInitialization::Contains(graph, identity.transitionData) || graph->isActive ||
+						graph->rootGenerator.get() != root || graph->globalTransitionData.get() != transitionData) return Outcome::changed;
+					GraphCache::ResolvePreparedMismatch(name, *startupPlan, GraphCache::PreparedMismatch::differentShape);
+				}
+				if (options.performanceLogging && GraphPerformance::WantsDetail()) {
+					LogGraphDetail("[{}] '{}' startup candidate mismatch, verifiedPrefix={}, differentShape=true, matchedAlternate=false, reusedPreparedIds=false.",
+						source, name, replayPrefix);
+				}
+			}
+			return Outcome::belowLimit;
+		}
 		const auto traversalUs = micros(start);
 		const auto nodeCount = nodes.size();
 
@@ -1447,7 +1655,9 @@ namespace
 				using GraphCache::PreparedMismatch;
 				auto mismatch = PreparedMismatch::plan;
 				if (changedShape) mismatch = PreparedMismatch::differentShape;
-				else if (replay == false && (startupHit || verifiedAlternative == startupPlan.get())) {
+				else if (replay == false &&
+					(startupHit || verifiedAlternative == startupPlan.get() ||
+						((hit ? lookup.entry->stateMachines : fresh.stateMachines) == startupPlan->entry->stateMachines))) {
 					mismatch = PreparedMismatch::topology;
 				}
 				GraphCache::ResolvePreparedMismatch(name, *startupPlan, mismatch);
